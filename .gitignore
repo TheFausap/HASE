@@ -1,0 +1,33 @@
+# Virtual environments & local config
+.venv/
+venv/
+.env
+.env.local
+
+# HASE runtime state, experiment outputs & local paper PDFs
+.hase/
+runs/
+*.pdf
+data/s2d_raw/.cache/
+data/s2d_raw/.gitattributes
+
+# Python build / cache / test artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Checkpoints & exported model weights
+*.pt
+*.pth
+*.safetensors
+
+# Editor / OS metadata
+.DS_Store
+.vscode/
+.idea/

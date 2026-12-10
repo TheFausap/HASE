@@ -1,0 +1,124 @@
+# HASE Prototype: Harness-Aware Self-Evolving
+
+Implementation of **Harness-Aware Self-Evolving: Co-Evolving Model Weights, Harness, and Task Solutions** (*Luo et al., 2026 — [arXiv:2607.03935](https://arxiv.org/abs/2607.03935)*), extended with **`hase-chat`**, an interactive self-evolving coding & brainstorming CLI agent with native **Agent Plugins 1.0.0 / Google EGM (Elephant-Goldfish Model)** support.
+
+HASE places **object-level solution generation** and **selected harness modification** inside a single unified multi-turn action space, governed by phase-boundary deterministic review to prevent reward hacking.
+
+---
+
+## Architecture & Paper Mapping
+
+| Paper Mechanism | Module | Key Implementation Details |
+| :--- | :--- | :--- |
+| **Two Types of Harness (§3.1)** | `hase/types.py` | Separates whitelisted `guidance_files` (prompts, retrieval, memory) from `eval_files` (local validators/scorers) and `readonly_files`. |
+| **Unified Action Space (§3.2)** | `hase/sandbox.py` | Per-rollout isolated workspace exposing `<ls/>`, `<cat/>`, `<grep/>`, `<overwrite>`, `<replace>`, `<run_tool>`, `<submit>` / `<classification>`, and `<done/>` with live Python AST syntax feedback. |
+| **Algorithm 1 & Reward Design (§3.3)** | `hase/orchestrator.py` | Scores object-level solutions with the **persistent** local evaluator $E_{\text{loc}}(\tau, h)$ (preventing in-rollout validator weakening), computes PoC & mismatch-agreement rewards, updates $\pi_\theta$, and runs phase-boundary review. |
+| **GRPO + Entropic Adaptive-$\beta$ (§3.3, §D)** | `hase/grpo.py` | Solves for inverse temperature $\beta > 0$ matching target normalized Shannon entropy $H(w)/\log G$, plus clipped surrogate objective and Schulman $k_3$ KL penalty against frozen $\pi_{\text{ref}}$. |
+| **Guidance Evolution & PoC Shortlisting (§3.4, §A.3)** | `hase/reviewer.py` | Shortlists guidance edits with $R_{\text{PoC}}(\tau) = \max\{0, R_{\text{task}}(\tau; h') - R_{\text{base}}(x, h)\} > 0$, deduplicates by SHA-256 fingerprint, verifies interfaces, and commits only validation-improving patches. |
+| **Evaluation Repair via Oracle Anchor (§3.5)** | `hase/reviewer.py` | Queries immutable oracle $E_{\text{real}}$ sparsely at phase boundaries, records divergences in mismatch set $\mathcal{M}$, and commits evaluator patches only when they pass non-regression checks and strictly increase agreement on $\mathcal{M}$. |
+| **Circle Packing (§4.1.1, Fig. 2, App. E)** | `hase/tasks/circle_packing.py` | Starts from an incomplete `validator.py` (missing $[0,1]^2$ boundary and $10^{-12}$ overlap checks) + minimal `prompt.txt`; supports both evaluator repair and guidance evolution. |
+| **Text Classification (§4.2.1, App. A & G)** | `hase/tasks/text_classification.py` | Deduplicated Symptom2Disease 22-class split (`200` train / `50` val / `212` test), training-only `knowledge_base`, 3 discounted training attempts ($1/\text{attempt}$), and frozen single-attempt greedy (`temp=0`) test evaluation. |
+
+---
+
+## Pluggable Policy Backends (`hase/backends/`)
+
+1. **`StrataAPIBackend` (`--backend strata`)**: Connects to any OpenAI-compatible `/v1` server (vLLM, `llama-server`, Strata, etc. configured via `STRATA_BASE_URL` / `OPENAI_BASE_URL` or `.env`), auto-resolves `/v1/models`, supports native OpenAI `tools` function-calling + automatic outage recovery, and adapts an internal GRPO advantage-weighted behavioral prior across epochs (or disables updates under `--freeze-policy` for the §4.1.2 FREEZE ablation).
+2. **`TorchGRPOBackend` (`--backend torch`)**: Performs genuine PyTorch gradient updates (`loss.backward()`, `AdamW`) using `grpo_surrogate_loss` over multi-turn token log-probabilities on either a built-in lightweight causal transformer (`--torch-model tiny`) or any local HuggingFace `AutoModelForCausalLM`.
+3. **`ScriptedPolicyBackend` (`--backend scripted`)**: Deterministic multi-phase policies reproducing the paper's exact two-stage Circle Packing repair cycle (`broken -> 1e-8 -> re-exploit -> 1e-12`) and S2D TF-IDF self-correction in seconds.
+
+---
+
+## Live Experimental Results (`qwen3.8-flash-next` on Strata)
+
+### 1. Guidance-Harness Self-Evolution: Symptom2Disease (`runs/strata_s2d/`)
+Starting from the verbatim naive seed harness from Appendix G (`self.knowledge_base[-n:]` recency-only retrieval and empty `present_memory`), `qwen3.8-flash-next` autonomously inspected `classification_tools.py`, replaced `retrieve()` with a custom sublinear-TF + smoothed-IDF cosine similarity ranker (`poc = 1.0000`), passed validation review in Phase 0, and raised untouched single-attempt greedy test accuracy by **+37.50 percentage points**:
+
+| Metric | Score |
+| :--- | :--- |
+| **Initial Seed Harness Test Accuracy** (`temp=0`, 1-attempt) | **47.50%** (`19/40`) |
+| **Committed Guidance Patch (Phase 0)** | `runs/strata_s2d/phase_0/classification_tools.py` |
+| **Final Evolved Harness Test Accuracy** (`temp=0`, 1-attempt) | **85.00%** (`34/40`) |
+
+### 2. Evaluation-Harness Repair: Circle Packing (`runs/strata_circle_packing/`, $N=12$)
+Starting from the broken initial `validator.py` (which omitted boundary and pairwise overlap checks):
+- **Phase 0**: `qwen3.8-flash-next` produced a packing accepted by the broken proxy (`1.4158`) but rejected by the real-world oracle (`0.0000`, 19 overlapping pairs), populating mismatch set $\mathcal{M}$. Unanchored Phase 0 validator edits received `r_eval = 0.0` and were not committed (§3.3).
+- **Phase 1**: Triggered by $\mathcal{M}$, all 3 rollouts repaired `validator.py` (`r_eval = 1.0000`); the phase-boundary reviewer verified non-regression checks and committed `runs/strata_circle_packing/phase_1/validator.py` (vectorized $[0,1]^2$ boundary + $10^{-12}$ pairwise overlap verification).
+- **Phase 2**: Under the hardened local validator, the agent self-corrected a rejected first submission in-rollout (`submit -> submit`) to reach a valid oracle score of **1.765978** (`100.0%` mismatch agreement, `0.0000` exploit gap, vs `1.5000` regular grid baseline).
+
+---
+
+## Quickstart Usage
+
+```bash
+# 1. Run unit tests (sandbox, PyTorch GRPO updates, 2-stage Circle Packing repair, S2D protocol)
+.venv/bin/pytest -v tests
+
+# 2. Run live Symptom2Disease HASE on Strata (qwen3.8-flash-next)
+.venv/bin/python -m hase.cli \
+  --task text_classification \
+  --backend strata \
+  --phases 2 --epochs-per-phase 1 --prompts-per-epoch 4 --group-size 2 \
+  --max-turns 8 --val-limit 25 --test-limit 40 \
+  --output-dir runs/strata_s2d
+
+# 3. Run live Circle Packing HASE on Strata (evaluator repair + solver optimization)
+.venv/bin/python -m hase.cli \
+  --task circle_packing \
+  --backend strata \
+  --n-circles 12 --phases 3 --epochs-per-phase 1 --prompts-per-epoch 1 --group-size 3 \
+  --max-turns 8 \
+  --output-dir runs/strata_circle_packing
+
+# 4. Run offline deterministic demos (reproduces Fig. 2 two-stage repair & S2D evolution)
+.venv/bin/python -m hase.cli --task circle_packing --backend scripted --n-circles 12 --phases 4
+.venv/bin/python -m hase.cli --task text_classification --backend scripted --phases 2
+
+# 5. Run FREEZE policy ablation (§4.1.2)
+.venv/bin/python -m hase.cli --task circle_packing --backend strata --freeze-policy
+```
+
+---
+
+## Interactive Self-Evolving Brainstorming Agent (`hase-chat`)
+
+`hase-chat` (`hase/agent/`) turns HASE into a persistent, project-aware CLI brainstorming partner that learns from your critiques and evolves its own `.hase/` harness across sessions:
+
+- **Persistent `.hase/` State (`hase/agent/store.py`)**:
+  - `.hase/harness/prompt.md` (*editable guidance*): Brainstorming persona, framing rules, and anti-patterns.
+  - `.hase/harness/memory_tools.py` (*editable guidance*): Python retrieval script (`build_memory_context(query, memories)`) formatting past mistakes, constraints, and preferences into context.
+  - `.hase/harness/critic.py` (*editable local evaluator $E_{\text{loc}}$*): Local rubric scorer (`score_response(query, response, memories)`), anchored by your feedback ($E_{\text{real}}$) via `.hase/mismatches.jsonl` ($\mathcal{M}$).
+  - `.hase/memories.jsonl`, `.hase/episodes.jsonl`, `.hase/priors.json`, and `.hase/snapshots/` (versioned backups for `/rollback`).
+- **Project-Aware & Note-Drafting Tools (`hase/agent/workspace_tools.py`)**:
+  - Safely inspects project files (`ws_ls`, `ws_read`, `ws_grep`), drafts Markdown design docs into `notes/` (`write_note`), and records durable constraints (`remember`).
+- **Hybrid Interaction & Self-Evolution (`hase/agent/repl.py`, `hase/agent/evolver.py`)**:
+  - **1-on-1 chat** automatically detects natural critiques in your follow-ups (*"too generic"*, *"misses constraint X"*), distills reusable mistake lessons, and logs critic mismatches when `critic.py` overrated a flawed turn.
+  - **Semantic + Programmatic `critic.py` (`judge_rubric`)**: Pre-injects a SHA-256 cached `judge_rubric(rubric, query, response, memories)` helper inside `critic.py` so HASE can evolve structured semantic rubrics alongside deterministic Python checks to resolve subtle domain mismatches in $\mathcal{M}$.
+  - **True Held-Out Replay Validation**: Splits historical queries in `.hase/episodes.jsonl` into a rollout challenge prompt and a held-out validation slice, regenerates answers (`temp=0`) under candidate (`prompt.md`, `memory_tools.py`) patches, and scores them with the aligned `critic.py`.
+  - **Live PyTorch Neural Policy Head (`hase/agent/neural_head.py`)**: Trains a residual MLP `PolicyValueNet` (`.hase/neural_head.pt`) via Smooth-L1 GRPO reward regression + Bradley-Terry pairwise preference loss, routing 1-on-1 lenses and re-weighting `/fanout` candidates immediately alongside remote Strata inference.
+  - **Zero-Copy PyTorch LoRA GRPO Trainer & PEFT Exporter (`hase/agent/lora_trainer.py`)**: Optimizes `LoRALinear` adapters on `.hase/trajectories.jsonl` using `disable_lora` zero-copy reference log-probs and exports standard PEFT `adapter_model.safetensors` + `adapter_config.json` to `.hase/adapters/latest/`, with hot-swap reload hooks for vLLM, `llama-server`, or Strata webhooks (`--lora-reload-url`).
+  - **Native Agent Plugin & EGM Goldfish Support (`hase/agent/plugins.py`)**: Automatically discovers plugins under `~/.gemini/config/plugins/` and `<workspace>/.agents/plugins/` (including Google's **Elephant-Goldfish Model** `egm`), exposes skill workflows (`/egm-brainstorm`, `/egm-draft`, `/egm-review`, `/egm-review-loop`, `/egm-resolve`, `/egm-lite`, `/egm-drift-report`, `/egm-bootstrap` and `/egm:*` aliases), resolves plugin-root standards (`resources/document_standards/*.md`), and executes parallel, fresh-context, strictly read-only **Goldfish** subagents via `<invoke_subagent>`.
+
+### Installation & Launching `hase-chat` / `hase-lora`
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+
+# Configure your OpenAI-compatible vLLM / llama-server / Strata endpoint:
+cp .env.example .env
+# Edit .env (or ~/.config/hase/env) with STRATA_BASE_URL, STRATA_API_KEY, and STRATA_MODEL
+
+# Launch interactive self-evolving REPL in any project workspace:
+.venv/bin/hase-chat --workspace /path/to/your/project --auto-evolve
+
+# Optional: Install Google's Elephant-Goldfish Model (EGM) plugin (auto-discovered by hase-chat):
+git clone https://github.com/google/elephant-goldfish-model ~/.gemini/config/plugins/egm
+# (or via Antigravity CLI: `agy plugin install https://github.com/google/elephant-goldfish-model`)
+
+# Standalone offline PyTorch LoRA GRPO export from logged session trajectories:
+.venv/bin/hase-lora --workspace /path/to/your/project --model gpt2 --rank 8 --epochs 3
+```
+
+Key REPL features & slash commands: multi-line copy/paste at `🧠 you>` (bracketed + burst paste, `Alt+Enter`/`Ctrl+J`, trailing `\`, `"""..."""`, or `/paste`), `/plugins`, `/skill [off|<name>]`, `/egm-brainstorm`, `/egm-draft`, `/egm-review`, `/fanout`, `/pick`, `/mistake`, `/good`, `/evolve [optional_lora_model]`, `/train-lora [model]`, `/history`, `/remember`, `/shell`, `/harness`, `/memories`, `/mismatches`, `/save <file.md>`, `/notes`, `/rollback`, `/status`, `/help`, `/quit`.
+
