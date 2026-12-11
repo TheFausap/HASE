@@ -11,6 +11,7 @@ from hase.backends.base import PolicyBackend
 from hase.backends.scripted import ScriptedPolicyBackend
 from hase.backends.strata_api import StrataAPIBackend
 from hase.backends.torch_grpo import TorchGRPOBackend
+from hase.backends.vllm_sleep_lora import VLLMSleepWakeLoRABackend
 from hase.orchestrator import HASEConfig, HASEOrchestrator, HASERunResult
 from hase.tasks.alpha_mining import AlphaMiningTask
 from hase.tasks.circle_packing import CirclePackingTask
@@ -575,6 +576,25 @@ def compute_alpha(data):
 
 
 def build_backend(args: argparse.Namespace) -> PolicyBackend:
+    if args.backend == "vllm_lora":
+        adapter_dir = str(Path(args.output_dir or "runs/latest") / "online_lora_adapter")
+        return VLLMSleepWakeLoRABackend(
+            base_url=args.strata_url,
+            api_key=args.strata_key,
+            model=args.strata_model,
+            lora_model_name_or_path=args.lora_model,
+            adapter_dir=adapter_dir,
+            vllm_adapter_path=args.vllm_lora_path,
+            adapter_name=args.lora_adapter_name,
+            sleep_level=args.sleep_level,
+            lora_r=args.lora_rank,
+            lora_alpha=args.lora_alpha,
+            lora_lr=args.lora_lr,
+            train_device=args.lora_device,
+            adapter_sync_cmd=args.adapter_sync_cmd,
+            lora_worker_url=args.lora_worker_url,
+            freeze_policy=args.freeze_policy,
+        )
     if args.backend == "strata":
         return StrataAPIBackend(
             base_url=args.strata_url,
@@ -632,17 +652,32 @@ def main(argv: list[str] | None = None) -> int:
         choices=["circle_packing", "heilbronn", "text_classification", "alpha_mining"],
         default="circle_packing",
     )
-    parser.add_argument("--backend", choices=["strata", "torch", "scripted"], default="strata")
+    parser.add_argument(
+        "--backend",
+        choices=["strata", "vllm_lora", "torch", "scripted"],
+        default="strata",
+    )
     parser.add_argument("--strata-url", default=None, help="OpenAI-compatible base URL")
     parser.add_argument("--strata-key", default=None, help="API key for Strata endpoint")
     parser.add_argument("--strata-model", default=None, help="Model ID on Strata (defaults to STRATA_MODEL/.env)")
     parser.add_argument("--torch-model", default="tiny", help="HF model name/path or 'tiny'")
+    parser.add_argument("--lora-model", default=None, help="HF model ID/path (or 'tiny') for online vLLM sleep/wake LoRA training")
+    parser.add_argument("--lora-rank", type=int, default=8, help="LoRA rank r for --backend vllm_lora")
+    parser.add_argument("--lora-alpha", type=int, default=16, help="LoRA alpha for --backend vllm_lora")
+    parser.add_argument("--lora-lr", type=float, default=1e-4, help="LoRA learning rate for --backend vllm_lora")
+    parser.add_argument("--lora-device", default=None, help="PyTorch training device for --backend vllm_lora ('cuda' or 'cpu')")
+    parser.add_argument("--lora-adapter-name", default="hase-online-lora", help="Dynamic LoRA adapter name registered in vLLM")
+    parser.add_argument("--vllm-lora-path", default=None, help="Adapter directory path as mounted inside vLLM container (defaults to <output-dir>/online_lora_adapter)")
+    parser.add_argument("--sleep-level", type=int, choices=[1, 2], default=1, help="vLLM /sleep offload level (1=offload weights to CPU RAM, 2=discard weights)")
+    parser.add_argument("--adapter-sync-cmd", default=None, help="Optional shell hook to sync adapter dir before /v1/load_lora_adapter")
+    parser.add_argument("--lora-worker-url", default=None, help="Optional zero-SSH HTTP `hase-lora-worker` URL on the vLLM host")
     parser.add_argument("--phases", type=int, default=4)
     parser.add_argument("--epochs-per-phase", type=int, default=1)
     parser.add_argument("--prompts-per-epoch", type=int, default=2)
     parser.add_argument("--group-size", type=int, default=3)
     parser.add_argument("--max-turns", type=int, default=8)
     parser.add_argument("--max-tokens", type=int, default=3072, help="Max tokens per policy turn")
+    parser.add_argument("--max-conv-tokens", type=int, default=22000, help="Hard conversation token cap per rollout (Appendix D: 22000)")
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--enable-thinking", action="store_true", help="Enable extended <think> traces during multi-turn rollouts")
     parser.add_argument("--freeze-policy", action="store_true", help="Run FREEZE policy ablation (§4.1.2)")
@@ -663,10 +698,10 @@ def main(argv: list[str] | None = None) -> int:
     elif args.task == "heilbronn":
         task = HeilbronnTrianglesTask(n_points=args.n_points)
     elif args.task == "alpha_mining":
-        val_pol = policy if args.backend == "strata" else None
+        val_pol = policy if args.backend in {"strata", "vllm_lora"} else None
         task = AlphaMiningTask(csv_path=args.alpha_csv, validation_policy=val_pol)
     else:
-        val_pol = policy if args.backend == "strata" else None
+        val_pol = policy if args.backend in {"strata", "vllm_lora"} else None
         task = TextClassificationTask(
             validation_policy=val_pol,
             val_eval_limit=args.val_limit if args.val_limit > 0 else None,
@@ -679,6 +714,7 @@ def main(argv: list[str] | None = None) -> int:
         group_size=args.group_size,
         max_turns=args.max_turns,
         max_tokens_per_turn=args.max_tokens,
+        max_conversation_tokens=args.max_conv_tokens,
         rollout_temperature=args.temperature,
         rollout_thinking=args.enable_thinking,
         output_dir=args.output_dir,

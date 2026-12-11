@@ -30,6 +30,7 @@ dev = [
 hase = "hase.cli:main"
 hase-chat = "hase.chat_cli:main"
 hase-lora = "hase.agent.lora_trainer:main"
+hase-lora-worker = "hase.backends.vllm_sleep_lora:main"
 
 [tool.setuptools.packages.find]
 include = ["hase*"]

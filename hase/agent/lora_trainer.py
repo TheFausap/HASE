@@ -214,8 +214,9 @@ def reload_lora_on_server(
     adapter_dir: Path,
     adapter_name: str = "hase-latest",
     api_key: str | None = None,
+    load_inplace: bool = True,
 ) -> dict[str, Any]:
-    """Trigger hot-swap LoRA reload on vLLM, `llama-server`, or a custom Strata webhook."""
+    """Trigger hot-swap LoRA reload on vLLM (`load_inplace` + unload fallback), `llama-server`, or Strata."""
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -224,7 +225,30 @@ def reload_lora_on_server(
     try:
         if url.endswith("/v1/load_lora_adapter"):
             payload: Any = {"lora_name": adapter_name, "lora_path": str(adapter_dir)}
-        elif url.endswith("/lora-adapters"):
+            if load_inplace:
+                payload["load_inplace"] = True
+            resp = requests.post(url, headers=headers, json=payload, timeout=30.0)
+            if resp.status_code in {400, 404, 409, 422} and load_inplace:
+                # First-time load or older vLLM without `load_inplace`: unload if present, then plain load
+                unload_url = url[: -len("/load_lora_adapter")] + "/unload_lora_adapter"
+                requests.post(
+                    unload_url,
+                    headers=headers,
+                    json={"lora_name": adapter_name},
+                    timeout=15.0,
+                )
+                resp = requests.post(
+                    url,
+                    headers=headers,
+                    json={"lora_name": adapter_name, "lora_path": str(adapter_dir)},
+                    timeout=30.0,
+                )
+            return {
+                "ok": resp.status_code < 400,
+                "status_code": resp.status_code,
+                "body": resp.text[:300],
+            }
+        if url.endswith("/lora-adapters"):
             payload = [{"id": 0, "scale": 1.0, "path": str(adapter_dir)}]
         else:
             payload = {
@@ -276,17 +300,25 @@ class LoRAGRPOTrainer:
             from transformers import AutoModelForCausalLM, AutoTokenizer
 
             self.is_hf = True
+            preferred_dtype = torch.bfloat16 if self.device.type == "cuda" else torch.float32
             try:
                 self.tokenizer = AutoTokenizer.from_pretrained(
-                    model_name_or_path, local_files_only=True
+                    model_name_or_path, local_files_only=True, trust_remote_code=True
                 )
                 self.model = AutoModelForCausalLM.from_pretrained(
-                    model_name_or_path, local_files_only=True, dtype=torch.float32
+                    model_name_or_path,
+                    local_files_only=True,
+                    trust_remote_code=True,
+                    dtype=preferred_dtype,
                 ).to(self.device)
             except OSError:
-                self.tokenizer = AutoTokenizer.from_pretrained(model_name_or_path)
+                self.tokenizer = AutoTokenizer.from_pretrained(
+                    model_name_or_path, trust_remote_code=True
+                )
                 self.model = AutoModelForCausalLM.from_pretrained(
-                    model_name_or_path, dtype=torch.float32
+                    model_name_or_path,
+                    trust_remote_code=True,
+                    dtype=preferred_dtype,
                 ).to(self.device)
             if self.tokenizer.pad_token_id is None:
                 self.tokenizer.pad_token = self.tokenizer.eos_token

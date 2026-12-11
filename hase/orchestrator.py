@@ -41,6 +41,7 @@ class HASEConfig:
     max_turns: int = 10
     rollout_temperature: float = 0.7
     max_tokens_per_turn: int = 3072
+    max_conversation_tokens: int = 22000  # Appendix D hard 22k-token conversation cap
     rollout_thinking: bool = False
     advantage_mode: str = "entropic"  # "entropic" | "zscore"
     target_entropy_ratio: float = 0.75
@@ -148,6 +149,8 @@ class HASEOrchestrator:
                 )
                 if eval_res.is_terminal:
                     break
+                if self._exceeds_conversation_token_cap(messages, out):
+                    break
                 obs = tool_feedback
                 messages.append({"role": "assistant", "content": out.text})
                 messages.append({"role": "user", "content": obs})
@@ -176,6 +179,8 @@ class HASEOrchestrator:
             )
             if action.kind == "done":
                 break
+            if self._exceeds_conversation_token_cap(messages, out):
+                break
 
             obs = tool_feedback
             messages.append({"role": "assistant", "content": out.text})
@@ -183,6 +188,22 @@ class HASEOrchestrator:
 
         traj.final_harness = sandbox.harness.clone()
         return traj
+
+    def _exceeds_conversation_token_cap(
+        self,
+        messages: list[dict[str, str]],
+        out: Any,
+    ) -> bool:
+        """Enforce Appendix D's hard 22,000-token conversation cap to prevent vLLM KV-cache exhaustion."""
+        cap = self.config.max_conversation_tokens
+        if cap <= 0:
+            return False
+        if out.prompt_token_ids is not None and out.response_token_ids is not None:
+            used_tokens = len(out.prompt_token_ids) + len(out.response_token_ids)
+        else:
+            total_chars = sum(len(m.get("content", "")) for m in messages) + len(out.text or "")
+            used_tokens = total_chars // 4
+        return used_tokens >= cap
 
     def _score_and_collect_candidates(
         self,
