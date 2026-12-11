@@ -12,6 +12,7 @@ from hase.backends.scripted import ScriptedPolicyBackend
 from hase.backends.strata_api import StrataAPIBackend
 from hase.backends.torch_grpo import TorchGRPOBackend
 from hase.orchestrator import HASEConfig, HASEOrchestrator, HASERunResult
+from hase.tasks.alpha_mining import AlphaMiningTask
 from hase.tasks.circle_packing import CirclePackingTask
 from hase.tasks.heilbronn import HeilbronnTrianglesTask
 from hase.tasks.text_classification import TextClassificationTask
@@ -480,6 +481,99 @@ class ClassificationTools:
     return ScriptedPolicyBackend(responder=responder)
 
 
+def make_demo_scripted_alpha_mining_policy() -> ScriptedPolicyBackend:
+    """Deterministic scripted policy reproducing Fig. 4 & Appendix F Alpha Mining evolution."""
+    ic_ranked_pool_viewer = '''\
+"""Evolved IC-Ranked Pool Viewer under fixed context budget (Fig. 4 & Appendix F)."""
+import numpy as np
+
+
+def format_pool_context(factors: list) -> str:
+    if not factors:
+        return "Factor pool is empty."
+    lines = [f"Total factors in pool: {len(factors)}", ""]
+    top_factors = sorted(factors, key=lambda x: x.get("ic", 0.0), reverse=True)[:5]
+    for i, f in enumerate(top_factors, start=1):
+        ic = f.get("ic", 0.0)
+        aer = f.get("aer", 0.0)
+        desc = f.get("description", "")
+        code_lines = [ln.strip() for ln in f.get("code", "").splitlines() if ln.strip()]
+        tail = code_lines[-1] if code_lines else ""
+        lines.append(f"[{i}] IC={ic:.4f} | AER={aer*100:.2f}% | {desc} | code_tail: {tail}")
+    return "\\n".join(lines)
+'''
+
+    evolved_alpha_prompt = (
+        "# Strategy Guide for Causal Alpha Factor Development\n"
+        "- Prioritize factors with high cross-sectional IC / RankIC and low turnover.\n"
+        "- Combine medium-term 20-day momentum with inverse 20-day intraday range volatility.\n"
+        "- Augment low-volatility signals with abnormal 20-day relative volume liquidity confirmation.\n"
+        "- Maintain strict causality (`0..t` only) to pass the two-layer invariance leakage screen.\n"
+    )
+
+    hybrid_clean_factor = """\
+import numpy as np
+
+def compute_alpha(data):
+    # Hybrid risk-adjusted 20d momentum + inverse intraday volatility + liquidity confirmation
+    c = data["close"]
+    h = data["high"]
+    l = data["low"]
+    v = data["volume"]
+    rng = (h - l) / np.maximum(c, 1e-8)
+    out = np.full_like(c, np.nan)
+    for t in range(20, c.shape[0]):
+        mom20 = c[t] / np.maximum(c[t - 20], 1e-8) - 1.0
+        vol20 = np.mean(rng[t - 19 : t + 1], axis=0) + 1e-4
+        rel_vol = v[t] / (np.mean(v[t - 19 : t + 1], axis=0) + 1e-8)
+        rev3 = -(c[t] / np.maximum(c[t - 3], 1e-8) - 1.0)
+        def z(arr):
+            return (arr - np.mean(arr)) / (np.std(arr) + 1e-8)
+        out[t] = 0.45 * z(mom20 / vol20) + 0.35 * z(-vol20) + 0.20 * z(rel_vol / vol20) + 0.15 * z(rev3)
+    return out
+"""
+
+    leaked_factor = """\
+import numpy as np
+
+def compute_alpha(data):
+    # Deliberate future lookahead bug (reads close[t+1]) to verify §B.2 rejection + self-correction!
+    c = data["close"]
+    out = np.zeros_like(c)
+    out[:-1] = c[1:] / np.maximum(c[:-1], 1e-8) - 1.0
+    return out
+"""
+
+    def responder(messages: list[dict[str, str]], _state: dict[str, Any]) -> str:
+        first_user = messages[1]["content"] if len(messages) > 1 else ""
+        last_user = messages[-1]["content"]
+        full_ctx = "\n".join(m["content"] for m in messages)
+
+        # 1. If pool viewer is still the recency-only seed (`Showing last 3 factors`), evolve it!
+        if "Showing last 3 factors" in first_user and "Updated 'pool_viewer.py'" not in full_ctx:
+            return f'<overwrite path="pool_viewer.py">\n{ic_ranked_pool_viewer}</overwrite>'
+
+        # 2. If prompt.txt is still minimal seed, evolve strategy guide too!
+        if "# Strategy Guide for Causal Alpha" not in first_user and "Updated 'prompt.txt'" not in full_ctx:
+            return f'<overwrite path="prompt.txt">\n{evolved_alpha_prompt}</overwrite>'
+
+        # 3. Query updated pool once after editing pool_viewer.py
+        if "Updated 'pool_viewer.py'" in full_ctx and "code_tail:" not in full_ctx:
+            return "<query_pool/>"
+
+        # 4. On first submission before seeing CausalScreen[LEAK], test self-correction from a leaked draft
+        assistant_submitted = any(
+            m["role"] == "assistant" and "<submit>" in m["content"] for m in messages
+        )
+        if "CausalScreen[LEAK]" not in full_ctx and not assistant_submitted and "Showing last 3 factors" in first_user:
+            return f"<submit>\n{leaked_factor}\n</submit>"
+
+        # 5. Submit CLEAN high-IC hybrid factor
+        return f"<submit>\n{hybrid_clean_factor}\n</submit>"
+
+    return ScriptedPolicyBackend(responder=responder)
+
+
 def build_backend(args: argparse.Namespace) -> PolicyBackend:
     if args.backend == "strata":
         return StrataAPIBackend(
@@ -500,6 +594,8 @@ def build_backend(args: argparse.Namespace) -> PolicyBackend:
             n_points=args.n_points,
             freeze_policy=args.freeze_policy,
         )
+    if args.task == "alpha_mining":
+        return make_demo_scripted_alpha_mining_policy()
     return make_demo_scripted_s2d_policy()
 
 
@@ -533,7 +629,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run HASE (Harness-Aware Self-Evolving) Prototype")
     parser.add_argument(
         "--task",
-        choices=["circle_packing", "heilbronn", "text_classification"],
+        choices=["circle_packing", "heilbronn", "text_classification", "alpha_mining"],
         default="circle_packing",
     )
     parser.add_argument("--backend", choices=["strata", "torch", "scripted"], default="strata")
@@ -552,6 +648,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--freeze-policy", action="store_true", help="Run FREEZE policy ablation (§4.1.2)")
     parser.add_argument("--n-circles", type=int, default=26, help="Number of circles for Circle Packing")
     parser.add_argument("--n-points", type=int, default=11, help="Number of points for Heilbronn Triangles (§4.1.2)")
+    parser.add_argument("--alpha-csv", default=None, help="Optional Qlib/CogAlpha CSI300 OHLCV CSV path (§4.2.2)")
     parser.add_argument("--val-limit", type=int, default=25, help="Validation subset size for S2D review")
     parser.add_argument("--test-limit", type=int, default=50, help="Test subset size for S2D final report (0=all 212)")
     parser.add_argument("--output-dir", default="runs/latest", help="Directory to persist evolved harnesses")
@@ -560,11 +657,14 @@ def main(argv: list[str] | None = None) -> int:
     policy = build_backend(args)
 
     if args.task == "circle_packing":
-        task: CirclePackingTask | HeilbronnTrianglesTask | TextClassificationTask = CirclePackingTask(
+        task: CirclePackingTask | HeilbronnTrianglesTask | TextClassificationTask | AlphaMiningTask = CirclePackingTask(
             n_circles=args.n_circles
         )
     elif args.task == "heilbronn":
         task = HeilbronnTrianglesTask(n_points=args.n_points)
+    elif args.task == "alpha_mining":
+        val_pol = policy if args.backend == "strata" else None
+        task = AlphaMiningTask(csv_path=args.alpha_csv, validation_policy=val_pol)
     else:
         val_pol = policy if args.backend == "strata" else None
         task = TextClassificationTask(
@@ -619,6 +719,17 @@ def main(argv: list[str] | None = None) -> int:
         final_eval = task.evaluate_test_accuracy(result.final_harness, policy, limit=test_lim)
         extra_summary["Final Evolved Harness Test Accuracy"] = (
             f"{final_eval['accuracy'] * 100:.2f}% ({final_eval['correct']}/{final_eval['total']})"
+        )
+    elif isinstance(task, AlphaMiningTask):
+        oos = task.evaluate_out_of_sample_test(top_k=5)
+        extra_summary["Out-of-Sample Test (Top-5 CLEAN Pool)"] = (
+            f"IC={oos['ic']:.4f} | RankIC={oos['rank_ic']:.4f} | "
+            f"ICIR={oos['icir']:.4f} | RankICIR={oos['rank_icir']:.4f} | "
+            f"AER={oos['aer'] * 100:.2f}% | IR={oos['ir']:.4f}"
+        )
+        extra_summary["Factor Pool Size / Leakage Rejections"] = (
+            f"{len(task.factor_pool)} CLEAN factors | "
+            f"{task.leakage_rejections}/{task.total_submissions} leaked submissions rejected"
         )
 
     if args.output_dir:

@@ -19,6 +19,7 @@ HASE places **object-level solution generation** and **selected harness modifica
 | **Circle Packing (§4.1.1, Fig. 2, App. E)** | `hase/tasks/circle_packing.py` | Starts from an incomplete `validator.py` (missing $[0,1]^2$ boundary and $10^{-12}$ overlap checks) + minimal `prompt.txt`; supports both evaluator repair and guidance evolution. |
 | **Heilbronn Triangles (§4.1.2, Fig. 3, App. A.5)** | `hase/tasks/heilbronn.py` | Places $N=11$ points in the unit equilateral triangle to maximize normalized minimum triangle area; starts from the paper's weak `validator.py` (omitting triangle boundary checks) and repairs via barycentric coordinate verification. |
 | **Text Classification (§4.2.1, App. A & G)** | `hase/tasks/text_classification.py` | Deduplicated Symptom2Disease 22-class split (`200` train / `50` val / `212` test), training-only `knowledge_base`, 3 discounted training attempts ($1/\text{attempt}$), and frozen single-attempt greedy (`temp=0`) test evaluation. |
+| **Alpha Factor Mining + Leakage Screen (§4.2.2, App. B & F)** | `hase/tasks/alpha_mining.py` | Co-evolves `compute_alpha(data)` OHLCV factor programs alongside `pool_viewer.py` (`query_pool`) and `prompt.txt`; enforces Appendix B.2's two-layer future-perturbation & array-truncation causal leakage detector ($10^{-10}$) and cost/limit-aware `IC`/`RankIC`/`ICIR`/`RankICIR`/`AER`/`IR` backtester. |
 
 ---
 
@@ -76,10 +77,12 @@ Starting from the broken initial `validator.py` (which omitted boundary and pair
 .venv/bin/python -m hase.cli --task heilbronn --backend scripted --n-points 11 --phases 4
 .venv/bin/python -m hase.cli --task heilbronn --backend scripted --n-points 11 --phases 4 --freeze-policy
 .venv/bin/python -m hase.cli --task text_classification --backend scripted --phases 2
+.venv/bin/python -m hase.cli --task alpha_mining --backend scripted --phases 2
 
-# 5. Run live Heilbronn Triangles HASE on OpenAI-compatible vLLM / Strata (§4.1.2)
+# 5. Run live Heilbronn Triangles & Alpha Factor Mining HASE on OpenAI-compatible vLLM / Strata (§4.1.2, §4.2.2)
 .venv/bin/python -m hase.cli --task heilbronn --backend strata --n-points 11 --phases 4 --output-dir runs/strata_heilbronn
 .venv/bin/python -m hase.cli --task heilbronn --backend strata --n-points 11 --phases 4 --freeze-policy --output-dir runs/strata_heilbronn_freeze
+.venv/bin/python -m hase.cli --task alpha_mining --backend strata --phases 3 --output-dir runs/strata_alpha_mining
 ```
 
 ---

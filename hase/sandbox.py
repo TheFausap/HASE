@@ -186,7 +186,15 @@ def parse_action(response_text: str) -> SandboxAction:
             raw_text=response_text,
         )
 
-    # 8. Check <ls/> or <ls></ls>
+    # 8. Check <query_pool/> convenience alias for Alpha Mining (Appendix F)
+    if re.search(r"<query_pool\s*/?>", cleaned, flags=re.IGNORECASE):
+        return SandboxAction(
+            kind="run_tool",
+            args={"name": "query_pool", "payload": ""},
+            raw_text=response_text,
+        )
+
+    # 9. Check <ls/> or <ls></ls>
     if re.search(r"<ls\s*/?>", cleaned, flags=re.IGNORECASE):
         return SandboxAction(kind="ls", args={}, raw_text=response_text)
 
