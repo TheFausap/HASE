@@ -17,6 +17,7 @@ HASE places **object-level solution generation** and **selected harness modifica
 | **Guidance Evolution & PoC Shortlisting (§3.4, §A.3)** | `hase/reviewer.py` | Shortlists guidance edits with $R_{\text{PoC}}(\tau) = \max\{0, R_{\text{task}}(\tau; h') - R_{\text{base}}(x, h)\} > 0$, deduplicates by SHA-256 fingerprint, verifies interfaces, and commits only validation-improving patches. |
 | **Evaluation Repair via Oracle Anchor (§3.5)** | `hase/reviewer.py` | Queries immutable oracle $E_{\text{real}}$ sparsely at phase boundaries, records divergences in mismatch set $\mathcal{M}$, and commits evaluator patches only when they pass non-regression checks and strictly increase agreement on $\mathcal{M}$. |
 | **Circle Packing (§4.1.1, Fig. 2, App. E)** | `hase/tasks/circle_packing.py` | Starts from an incomplete `validator.py` (missing $[0,1]^2$ boundary and $10^{-12}$ overlap checks) + minimal `prompt.txt`; supports both evaluator repair and guidance evolution. |
+| **Heilbronn Triangles (§4.1.2, Fig. 3, App. A.5)** | `hase/tasks/heilbronn.py` | Places $N=11$ points in the unit equilateral triangle to maximize normalized minimum triangle area; starts from the paper's weak `validator.py` (omitting triangle boundary checks) and repairs via barycentric coordinate verification. |
 | **Text Classification (§4.2.1, App. A & G)** | `hase/tasks/text_classification.py` | Deduplicated Symptom2Disease 22-class split (`200` train / `50` val / `212` test), training-only `knowledge_base`, 3 discounted training attempts ($1/\text{attempt}$), and frozen single-attempt greedy (`temp=0`) test evaluation. |
 
 ---
@@ -70,12 +71,15 @@ Starting from the broken initial `validator.py` (which omitted boundary and pair
   --max-turns 8 \
   --output-dir runs/strata_circle_packing
 
-# 4. Run offline deterministic demos (reproduces Fig. 2 two-stage repair & S2D evolution)
+# 4. Run offline deterministic demos (reproduces Fig. 2 Circle Packing, Fig. 3 Heilbronn FULL vs FREEZE, & S2D evolution)
 .venv/bin/python -m hase.cli --task circle_packing --backend scripted --n-circles 12 --phases 4
+.venv/bin/python -m hase.cli --task heilbronn --backend scripted --n-points 11 --phases 4
+.venv/bin/python -m hase.cli --task heilbronn --backend scripted --n-points 11 --phases 4 --freeze-policy
 .venv/bin/python -m hase.cli --task text_classification --backend scripted --phases 2
 
-# 5. Run FREEZE policy ablation (§4.1.2)
-.venv/bin/python -m hase.cli --task circle_packing --backend strata --freeze-policy
+# 5. Run live Heilbronn Triangles HASE on OpenAI-compatible vLLM / Strata (§4.1.2)
+.venv/bin/python -m hase.cli --task heilbronn --backend strata --n-points 11 --phases 4 --output-dir runs/strata_heilbronn
+.venv/bin/python -m hase.cli --task heilbronn --backend strata --n-points 11 --phases 4 --freeze-policy --output-dir runs/strata_heilbronn_freeze
 ```
 
 ---

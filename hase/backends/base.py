@@ -43,3 +43,6 @@ class PolicyBackend(ABC):
     @abstractmethod
     def update_policy(self, trajectories: list[Trajectory]) -> dict[str, Any]:
         """Update policy parameters/priors from advantage-labeled rollout trajectories."""
+
+    def on_eval_harness_updated(self) -> None:
+        """Optional hook called when evaluator mismatches or evaluator commits invalidate old proxy scores."""

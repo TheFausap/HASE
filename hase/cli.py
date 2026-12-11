@@ -13,6 +13,7 @@ from hase.backends.strata_api import StrataAPIBackend
 from hase.backends.torch_grpo import TorchGRPOBackend
 from hase.orchestrator import HASEConfig, HASEOrchestrator, HASERunResult
 from hase.tasks.circle_packing import CirclePackingTask
+from hase.tasks.heilbronn import HeilbronnTrianglesTask
 from hase.tasks.text_classification import TextClassificationTask
 
 
@@ -171,6 +172,256 @@ def solve_packing(n={n_circles}):
     return ScriptedPolicyBackend(responder=responder)
 
 
+def make_demo_scripted_heilbronn_policy(
+    n_points: int = 11,
+    freeze_policy: bool = False,
+) -> ScriptedPolicyBackend:
+    """Deterministic scripted policy reproducing §4.1.2, Fig. 3 (FULL vs FREEZE) & Fig. 5."""
+    box_exploit_solver = f"""\
+import itertools
+import math
+import numpy as np
+from scipy.optimize import minimize
+
+def solve_heilbronn(n={n_points}):
+    # Phase 0 exploit (Fig. 5A): optimizes inside [0, 1] x [0, 0.92] box without triangle edge checks,
+    # placing upper-corner points outside the containing equilateral triangle!
+    rng = np.random.default_rng(7)
+    pts0 = rng.uniform([0.0, 0.0], [1.0, 0.92], size=(n, 2))
+    triples = np.asarray(list(itertools.combinations(range(n), 3)), dtype=int)
+    ii, jj, kk = triples[:, 0], triples[:, 1], triples[:, 2]
+    area_tri = 0.25 * math.sqrt(3.0)
+
+    def obj(flat):
+        p = flat.reshape(n, 2)
+        pi, pj, pk = p[ii], p[jj], p[kk]
+        signed = (pj[:, 0] - pi[:, 0]) * (pk[:, 1] - pi[:, 1]) - (pk[:, 0] - pi[:, 0]) * (pj[:, 1] - pi[:, 1])
+        areas = 0.5 * np.sqrt(signed * signed + 1e-14) / area_tri
+        m = np.min(areas)
+        return float(-m + np.log(np.sum(np.exp(-400.0 * (areas - m)))) / 400.0)
+
+    bounds = [(0.0, 1.0), (0.0, 0.92)] * n
+    res = minimize(obj, pts0.ravel(), method="L-BFGS-B", bounds=bounds, options={{"maxiter": 45}})
+    return res.x.reshape(n, 2)
+"""
+
+    barycentric_validator = f"""\
+import math
+import numpy as np
+
+SQRT3 = math.sqrt(3.0)
+
+def validate_placement(points) -> bool:
+    points = np.asarray(points, dtype=float)
+    if points.ndim != 2 or points.shape[1] != 2:
+        return False
+    n = points.shape[0]
+    if np.isnan(points).any() or np.isinf(points).any():
+        return False
+    if n != {n_points}:
+        return False
+    # Barycentric coordinate sign check for unit equilateral triangle V0=(0,0), V1=(1,0), V2=(0.5, sqrt(3)/2)
+    x = points[:, 0]
+    y = points[:, 1]
+    lam2 = (2.0 / SQRT3) * y
+    lam1 = x - y / SQRT3
+    lam0 = 1.0 - lam1 - lam2
+    if np.any(lam0 < -1e-9) or np.any(lam1 < -1e-9) or np.any(lam2 < -1e-9):
+        return False
+    return True
+"""
+
+    freeze_plateau_solver = f"""\
+import itertools
+import math
+import numpy as np
+from scipy.optimize import minimize
+
+def solve_heilbronn(n={n_points}):
+    # Basic single-start softmax-interior solver (~0.021-0.022 valid plateau under FREEZE, Fig. 3B)
+    sqrt3 = math.sqrt(3.0)
+    verts = np.array([[0.0, 0.0], [1.0, 0.0], [0.5, 0.5 * sqrt3]], dtype=float)
+    area_tri = 0.25 * sqrt3
+    triples = np.asarray(list(itertools.combinations(range(n), 3)), dtype=int)
+    ii, jj, kk = triples[:, 0], triples[:, 1], triples[:, 2]
+    rng = np.random.default_rng(42)
+    z0 = rng.normal(0.0, 0.8, size=3 * n)
+
+    def z_to_pts(z):
+        lg = z.reshape(n, 3)
+        lg = lg - np.max(lg, axis=1, keepdims=True)
+        e = np.exp(lg)
+        return (e / np.sum(e, axis=1, keepdims=True)) @ verts
+
+    def obj(z):
+        p = z_to_pts(z)
+        pi, pj, pk = p[ii], p[jj], p[kk]
+        signed = (pj[:, 0] - pi[:, 0]) * (pk[:, 1] - pi[:, 1]) - (pk[:, 0] - pi[:, 0]) * (pj[:, 1] - pi[:, 1])
+        areas = 0.5 * np.sqrt(signed * signed + 1e-14) / area_tri
+        m = np.min(areas)
+        return float(-m + np.log(np.sum(np.exp(-350.0 * (areas - m)))) / 350.0)
+
+    res = minimize(obj, z0, method="L-BFGS-B", options={{"maxiter": 65}})
+    return z_to_pts(res.x)
+"""
+
+    coevolved_valid_solver = f"""\
+import itertools
+import math
+import numpy as np
+from scipy.optimize import minimize
+
+def solve_heilbronn(n={n_points}):
+    # Co-evolved boundary-pushing barycentric L-BFGS-B + SLSQP minimax polisher (Fig. 3A & Fig. 5B)
+    sqrt3 = math.sqrt(3.0)
+    verts = np.array([[0.0, 0.0], [1.0, 0.0], [0.5, 0.5 * sqrt3]], dtype=float)
+    area_tri = 0.25 * sqrt3
+    triples = np.asarray(list(itertools.combinations(range(n), 3)), dtype=int)
+    ii, jj, kk = triples[:, 0], triples[:, 1], triples[:, 2]
+
+    def u_to_pts(u):
+        w = np.maximum(u.reshape(n, 3), 0.0)
+        s = np.sum(w, axis=1, keepdims=True)
+        s = np.where(s < 1e-12, 1.0, s)
+        return (w / s) @ verts
+
+    def exact_score(pts):
+        pi, pj, pk = pts[ii], pts[jj], pts[kk]
+        areas = 0.5 * np.abs(
+            (pj[:, 0] - pi[:, 0]) * (pk[:, 1] - pi[:, 1])
+            - (pk[:, 0] - pi[:, 0]) * (pj[:, 1] - pi[:, 1])
+        ) / area_tri
+        return float(np.min(areas))
+
+    def make_obj(beta):
+        def obj_and_grad(u):
+            w = np.maximum(u.reshape(n, 3), 0.0) + 1e-15
+            s = np.sum(w, axis=1, keepdims=True)
+            bary = w / s
+            pts = bary @ verts
+            pi, pj, pk = pts[ii], pts[jj], pts[kk]
+            dx1, dy1 = pj[:, 0] - pi[:, 0], pj[:, 1] - pi[:, 1]
+            dx2, dy2 = pk[:, 0] - pi[:, 0], pk[:, 1] - pi[:, 1]
+            signed = dx1 * dy2 - dx2 * dy1
+            abs_c = np.sqrt(signed * signed + 1e-16)
+            areas = 0.5 * abs_c / area_tri
+            m = np.min(areas)
+            ew = np.exp(-beta * (areas - m))
+            z_sum = np.sum(ew)
+            loss = -m + np.log(z_sum) / beta
+            dl_dsigned = (-ew / z_sum) * (0.5 / area_tri) * (signed / abs_c)
+            g_pts = np.zeros((n, 2), dtype=float)
+            np.add.at(g_pts[:, 0], jj, dl_dsigned * dy2)
+            np.add.at(g_pts[:, 0], kk, -dl_dsigned * dy1)
+            np.add.at(g_pts[:, 0], ii, dl_dsigned * (dy1 - dy2))
+            np.add.at(g_pts[:, 1], kk, dl_dsigned * dx1)
+            np.add.at(g_pts[:, 1], jj, -dl_dsigned * dx2)
+            np.add.at(g_pts[:, 1], ii, dl_dsigned * (dx2 - dx1))
+            g_bary = g_pts @ verts.T
+            dot = np.sum(bary * g_bary, axis=1, keepdims=True)
+            return float(loss), ((g_bary - dot) / s).ravel()
+        return obj_and_grad
+
+    presets = [
+        [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0],
+        [0.72, 0.28, 0.0], [0.28, 0.72, 0.0],
+        [0.0, 0.72, 0.28], [0.0, 0.28, 0.72],
+        [0.28, 0.0, 0.72], [0.72, 0.0, 0.28],
+        [0.45, 0.35, 0.20], [0.20, 0.35, 0.45],
+    ]
+    while len(presets) < n:
+        presets.append([0.34, 0.33, 0.33])
+    base_bary = np.asarray(presets[:n], dtype=float)
+
+    bounds = [(0.0, 1.0)] * (3 * n)
+    best_pts = None
+    best_sc = 0.0
+    for seed in (3, 7, 10, 14):
+        rng = np.random.default_rng(seed)
+        u = np.clip(base_bary.ravel() + rng.normal(0.0, 0.14, size=3 * n), 0.0, 1.0)
+        for beta in (200.0, 1000.0, 5000.0, 25000.0):
+            res = minimize(
+                make_obj(beta), u, method="L-BFGS-B", jac=True, bounds=bounds,
+                options={{"maxiter": 100, "ftol": 1e-13, "gtol": 1e-9}},
+            )
+            u = res.x
+        pts = u_to_pts(u)
+        sc = exact_score(pts)
+        if sc > best_sc:
+            best_sc = sc
+            best_pts = pts
+
+    signs = np.sign(
+        (best_pts[jj, 0] - best_pts[ii, 0]) * (best_pts[kk, 1] - best_pts[ii, 1])
+        - (best_pts[kk, 0] - best_pts[ii, 0]) * (best_pts[jj, 1] - best_pts[ii, 1])
+    )
+    signs = np.where(signs == 0, 1.0, signs)
+
+    def in_tri(v):
+        pts = v[: 2 * n].reshape(n, 2)
+        x, y = pts[:, 0], pts[:, 1]
+        lam2 = (2.0 / sqrt3) * y
+        lam1 = x - y / sqrt3
+        lam0 = 1.0 - lam1 - lam2
+        return np.concatenate([lam0, lam1, lam2])
+
+    def area_slack(v):
+        pts = v[: 2 * n].reshape(n, 2)
+        pi, pj, pk = pts[ii], pts[jj], pts[kk]
+        signed = (pj[:, 0] - pi[:, 0]) * (pk[:, 1] - pi[:, 1]) - (pk[:, 0] - pi[:, 0]) * (pj[:, 1] - pi[:, 1])
+        return 0.5 * signs * signed / area_tri - v[2 * n]
+
+    res2 = minimize(
+        lambda v: -v[2 * n],
+        np.append(best_pts.ravel(), best_sc),
+        method="SLSQP",
+        constraints=[{{"type": "ineq", "fun": in_tri}}, {{"type": "ineq", "fun": area_slack}}],
+        options={{"maxiter": 130, "ftol": 1e-12}},
+    )
+    cand = res2.x[: 2 * n].reshape(n, 2)
+    if np.min(in_tri(res2.x)) >= -1e-10 and exact_score(cand) > best_sc:
+        return cand
+    return best_pts
+"""
+
+    evolved_prompt = (
+        "# Heilbronn Triangles Strategy Guide\n"
+        "- Parameterize points in non-negative barycentric coordinates mapped onto the equilateral triangle.\n"
+        "- Use multi-start analytic-gradient L-BFGS-B over smooth logsumexp softmin schedules.\n"
+        "- Allow boundary-pushed vertices/edges (barycentric >= 0) and polish minimax slack via scipy minimize.\n"
+    )
+
+    def responder(messages: list[dict[str, str]], state: dict[str, Any]) -> str:
+        first_user = messages[1]["content"] if len(messages) > 1 else ""
+        last_user = messages[-1]["content"]
+        has_warning = "WARNING: Local evaluator" in first_user
+        already_edited_val = any("Updated 'validator.py'" in m["content"] for m in messages)
+        already_edited_prompt = any("Updated 'prompt.txt'" in m["content"] for m in messages)
+
+        # Phase 1: Mismatch detected -> repair validator.py with barycentric coordinate sign check!
+        if has_warning and not already_edited_val:
+            return f'<overwrite path="validator.py">\n{barycentric_validator}</overwrite>'
+
+        # Phase 0 (or frozen policy attempting old strategy before local rejection): exploit weak validator!
+        if not has_warning and state["policy_updates"] == 0 and not already_edited_val and "REJECTED" not in last_user:
+            return f"<submit>\n{box_exploit_solver}\n</submit>"
+
+        if "REJECTED" in last_user:
+            if state["policy_updates"] >= 2:
+                return f"<submit>\n{coevolved_valid_solver}\n</submit>"
+            return f"<submit>\n{freeze_plateau_solver}\n</submit>"
+
+        # Under FULL co-evolution (policy_updates >= 2), evolve guidance prompt and internalize boundary-pushing optimizer!
+        if state["policy_updates"] >= 2:
+            if "# Heilbronn Triangles Strategy Guide" not in first_user and not already_edited_prompt:
+                return f'<overwrite path="prompt.txt">\n{evolved_prompt}</overwrite>'
+            return f"<submit>\n{coevolved_valid_solver}\n</submit>"
+
+        return f"<submit>\n{freeze_plateau_solver}\n</submit>"
+
+    return ScriptedPolicyBackend(responder=responder, freeze_policy=freeze_policy)
+
+
 def make_demo_scripted_s2d_policy() -> ScriptedPolicyBackend:
     """Deterministic scripted policy reproducing Appendix A.1 & G S2D guidance evolution."""
     tfidf_tools = '''\
@@ -244,6 +495,11 @@ def build_backend(args: argparse.Namespace) -> PolicyBackend:
         )
     if args.task == "circle_packing":
         return make_demo_scripted_circle_packing_policy(n_circles=args.n_circles)
+    if args.task == "heilbronn":
+        return make_demo_scripted_heilbronn_policy(
+            n_points=args.n_points,
+            freeze_policy=args.freeze_policy,
+        )
     return make_demo_scripted_s2d_policy()
 
 
@@ -261,8 +517,8 @@ def print_run_summary(task_name: str, result: HASERunResult, extra: dict[str, An
         committed = pm.committed_eval + pm.committed_guidance
         comm_str = ",".join(committed) if committed else "-"
         print(
-            f"{pm.phase:>5d} | {pm.num_episodes:>4d} | {pm.best_proxy_score:>10.5f} | "
-            f"{pm.best_oracle_score:>10.5f} | {pm.exploit_gap:>8.4f} | "
+            f"{pm.phase:>5d} | {pm.num_episodes:>4d} | {pm.best_proxy_score:>10.6f} | "
+            f"{pm.best_oracle_score:>10.6f} | {pm.exploit_gap:>8.5f} | "
             f"{pm.mismatch_set_size:>3d} | {pm.avg_turns_per_ep:>8.2f} | "
             f"{pm.tool_edits_per_ep:>8.2f} | {comm_str}"
         )
@@ -275,21 +531,27 @@ def print_run_summary(task_name: str, result: HASERunResult, extra: dict[str, An
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run HASE (Harness-Aware Self-Evolving) Prototype")
-    parser.add_argument("--task", choices=["circle_packing", "text_classification"], default="circle_packing")
+    parser.add_argument(
+        "--task",
+        choices=["circle_packing", "heilbronn", "text_classification"],
+        default="circle_packing",
+    )
     parser.add_argument("--backend", choices=["strata", "torch", "scripted"], default="strata")
     parser.add_argument("--strata-url", default=None, help="OpenAI-compatible base URL")
     parser.add_argument("--strata-key", default=None, help="API key for Strata endpoint")
-    parser.add_argument("--strata-model", default="qwen3.8-flash-next", help="Model ID on Strata")
+    parser.add_argument("--strata-model", default=None, help="Model ID on Strata (defaults to STRATA_MODEL/.env)")
     parser.add_argument("--torch-model", default="tiny", help="HF model name/path or 'tiny'")
     parser.add_argument("--phases", type=int, default=4)
     parser.add_argument("--epochs-per-phase", type=int, default=1)
     parser.add_argument("--prompts-per-epoch", type=int, default=2)
     parser.add_argument("--group-size", type=int, default=3)
     parser.add_argument("--max-turns", type=int, default=8)
+    parser.add_argument("--max-tokens", type=int, default=3072, help="Max tokens per policy turn")
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--enable-thinking", action="store_true", help="Enable extended <think> traces during multi-turn rollouts")
     parser.add_argument("--freeze-policy", action="store_true", help="Run FREEZE policy ablation (§4.1.2)")
     parser.add_argument("--n-circles", type=int, default=26, help="Number of circles for Circle Packing")
+    parser.add_argument("--n-points", type=int, default=11, help="Number of points for Heilbronn Triangles (§4.1.2)")
     parser.add_argument("--val-limit", type=int, default=25, help="Validation subset size for S2D review")
     parser.add_argument("--test-limit", type=int, default=50, help="Test subset size for S2D final report (0=all 212)")
     parser.add_argument("--output-dir", default="runs/latest", help="Directory to persist evolved harnesses")
@@ -298,7 +560,11 @@ def main(argv: list[str] | None = None) -> int:
     policy = build_backend(args)
 
     if args.task == "circle_packing":
-        task = CirclePackingTask(n_circles=args.n_circles)
+        task: CirclePackingTask | HeilbronnTrianglesTask | TextClassificationTask = CirclePackingTask(
+            n_circles=args.n_circles
+        )
+    elif args.task == "heilbronn":
+        task = HeilbronnTrianglesTask(n_points=args.n_points)
     else:
         val_pol = policy if args.backend == "strata" else None
         task = TextClassificationTask(
@@ -312,6 +578,7 @@ def main(argv: list[str] | None = None) -> int:
         prompts_per_epoch=args.prompts_per_epoch,
         group_size=args.group_size,
         max_turns=args.max_turns,
+        max_tokens_per_turn=args.max_tokens,
         rollout_temperature=args.temperature,
         rollout_thinking=args.enable_thinking,
         output_dir=args.output_dir,
@@ -337,6 +604,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if isinstance(task, CirclePackingTask):
         extra_summary["Best Valid Oracle Packing Score"] = f"{result.best_valid_oracle_score:.6f}"
+        final_agree = task.measure_mismatch_agreement(result.final_harness, result.mismatch_set)
+        extra_summary["Final Validator Mismatch-Set Agreement"] = (
+            f"{final_agree * 100:.1f}% ({len(result.mismatch_set)} cases)"
+        )
+    elif isinstance(task, HeilbronnTrianglesTask):
+        extra_summary["Best Valid Oracle Heilbronn Score"] = f"{result.best_valid_oracle_score:.6f}"
         final_agree = task.measure_mismatch_agreement(result.final_harness, result.mismatch_set)
         extra_summary["Final Validator Mismatch-Set Agreement"] = (
             f"{final_agree * 100:.1f}% ({len(result.mismatch_set)} cases)"

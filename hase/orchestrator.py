@@ -40,7 +40,7 @@ class HASEConfig:
     group_size: int = 4
     max_turns: int = 10
     rollout_temperature: float = 0.7
-    max_tokens_per_turn: int = 1536
+    max_tokens_per_turn: int = 3072
     rollout_thinking: bool = False
     advantage_mode: str = "entropic"  # "entropic" | "zscore"
     target_entropy_ratio: float = 0.75
@@ -336,8 +336,8 @@ class HASEOrchestrator:
                             acts = "->".join(t.action.kind for t in traj.turns)
                             print(
                                 f"[Phase {phase} | Ep {epoch} | {task_in.get('id')} #{g_idx}] "
-                                f"actions=[{acts}] proxy={traj.proxy_score:.4f} "
-                                f"poc={traj.poc_score:.4f} r_eval={traj.eval_edit_reward:.4f}",
+                                f"actions=[{acts}] proxy={traj.proxy_score:.6f} "
+                                f"poc={traj.poc_score:.6f} r_eval={traj.eval_edit_reward:.4f}",
                                 flush=True,
                             )
 
@@ -410,6 +410,8 @@ class HASEOrchestrator:
                     mismatch_set=mismatch_set,
                     task=self.task,
                 )
+                if new_mismatches > 0 or committed_eval:
+                    self.policy.on_eval_harness_updated()
             else:
                 best_oracle_this_phase = best_proxy
 

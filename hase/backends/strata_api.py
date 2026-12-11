@@ -491,3 +491,7 @@ class StrataAPIBackend(PolicyBackend):
             "num_priors": len(self.behavioral_priors),
             "step": self.update_step,
         }
+
+    def on_eval_harness_updated(self) -> None:
+        """Discard stale pre-repair proxy priors when oracle divergence or validator repair occurs."""
+        self.behavioral_priors.clear()
