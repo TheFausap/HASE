@@ -68,7 +68,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--lora-worker-url",
         default=None,
-        help="Optional zero-SSH HTTP `hase-lora-worker` URL on the vLLM host (e.g. http://<vllm-ip>:9101)",
+        help="Optional zero-SSH HTTP `hase-lora-worker` URL on the vLLM host (e.g. http://<vllm-ip>:9101) for online LoRA and/or LatentMAS `/latent`",
+    )
+    parser.add_argument(
+        "--latent-model",
+        default=None,
+        help="Optional HuggingFace CausalLM ID/path (or 'tiny') for LatentMAS continuous multi-agent collaboration (`/latent` & `latent_collaborate`)",
+    )
+    parser.add_argument(
+        "--latent-steps",
+        type=int,
+        default=16,
+        help="Default continuous latent thought steps m per upstream agent in `/latent` (default: 16)",
     )
     parser.add_argument(
         "--fanout",
@@ -184,6 +195,9 @@ def main(argv: list[str] | None = None) -> int:
         shell_policy=shell_pol,
         resume_turns=0 if args.fresh else 6,
         lora_reload_url=args.lora_reload_url,
+        lora_worker_url=args.lora_worker_url,
+        latent_model=args.latent_model,
+        default_latent_steps=args.latent_steps,
         extra_plugin_dirs=[Path(p).resolve() for p in args.plugin_dir],
     )
     return repl.run_interactive()

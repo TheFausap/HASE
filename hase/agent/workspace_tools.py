@@ -74,6 +74,9 @@ TOOL_ALIASES: dict[str, str] = {
     "ask_question": "ask_question",
     "ws_ask": "ask_question",
     "ask_user": "ask_question",
+    "latent_collaborate": "latent_collaborate",
+    "latent_mas": "latent_collaborate",
+    "ws_latent": "latent_collaborate",
 }
 
 
@@ -134,6 +137,11 @@ Workspace, Shell & Web Reference Tools (emit tool tags to inspect/write files, r
     <option>Request revisions</option>
     </ask_question>
 
+14. Run LatentMAS continuous hidden-state + KV-cache multi-agent collaboration on the `:9101` PyTorch worker (`mode="sequential"` for `Planner->Critic->Refiner->Judger` or `mode="hierarchical"` for isolated specialist latent thoughts spliced into `Judger`):
+    <latent_collaborate mode="sequential" latent_steps="16">
+    Derive the optimal design trade-offs and edge-case invariants for...
+    </latent_collaborate>
+
 IMPORTANT: Do NOT repeat identical `<ws_ls>`, `<ws_read>`, or `<ws_grep>` calls you already ran in this turn.
 """
 
@@ -165,6 +173,7 @@ Invoke tools using your native function/tool-calling mechanism (NEVER invent cus
 - `write_note(path, content, mode="overwrite")`: Save a Markdown note under `notes/`.
 - `recall_history(query, limit=3)` / `remember(kind, content)`: Search prior episodes or store durable cross-session memories.
 - `invoke_subagent(name, role, prompt)`: Spawn a fresh-context, strictly read-only Goldfish subagent (call multiple times in one turn to execute reviewers in parallel).
+- `latent_collaborate(query, mode="sequential", latent_steps=16, context="")`: Run LatentMAS continuous hidden-state + KV-cache multi-agent deliberation on the `:9101` PyTorch worker (`sequential` or `hierarchical`).
 - `ask_question(question, options)` (or `questions=[...]`): Present a single-select interactive gate to the user.
 
 IMPORTANT: Do NOT repeat identical `ws_ls`, `ws_read`, or `ws_grep` calls already executed in this turn. Once tool calls are complete, write your plain Markdown response directly.
@@ -410,6 +419,36 @@ OPENAI_ELEPHANT_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "latent_collaborate",
+            "description": "Run LatentMAS continuous hidden-state + layer-wise KV-cache multi-agent collaboration on the PyTorch worker (`sequential`: Planner->Critic->Refiner->Judger; `hierarchical`: isolated specialists spliced into Judger) and return the synthesized reasoning.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Problem, math/code question, or architecture decision for the latent multi-agent team.",
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["sequential", "hierarchical"],
+                        "description": "Latent collaboration topology ('sequential' or 'hierarchical', default 'sequential').",
+                    },
+                    "latent_steps": {
+                        "type": "integer",
+                        "description": "Continuous auto-regressive latent thought steps m per upstream agent (default 16).",
+                    },
+                    "context": {
+                        "type": "string",
+                        "description": "Optional workspace snippet or constraints context.",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
 ]
 
 
@@ -469,6 +508,12 @@ def format_tool_label(action: AgentTurnAction) -> str:
     if k == "ask_question":
         q = " ".join(a.get("question", "").split())
         return q[:85] + ("…" if len(q) > 85 else "")
+    if k == "latent_collaborate":
+        mode = a.get("mode", "sequential")
+        steps = a.get("latent_steps", "16")
+        q = " ".join((action.content or a.get("query", "")).split())
+        q_short = q[:65] + ("…" if len(q) > 65 else "")
+        return f"mode={mode}, steps={steps}: {q_short}"
     if k == "unknown_tool":
         return a.get("raw_tag", "?")
     return ""
@@ -556,6 +601,9 @@ _CHILD_PARAM_NAMES = (
     "question",
     "questions",
     "options",
+    "latent_steps",
+    "steps",
+    "context",
 )
 
 
@@ -794,6 +842,22 @@ def _build_action_from_tag(
             content=q_text,
         )
 
+    if canonical == "latent_collaborate":
+        q_val = (body.strip() or attrs.get("query") or attrs.get("prompt") or attrs.get("task") or "").strip()
+        mode_val = (attrs.get("mode") or "sequential").strip().lower()
+        steps_val = (attrs.get("latent_steps") or attrs.get("steps") or "16").strip()
+        ctx_val = (attrs.get("context") or "").strip()
+        return AgentTurnAction(
+            kind="latent_collaborate",
+            args={
+                "query": q_val,
+                "mode": mode_val,
+                "latent_steps": steps_val,
+                "context": ctx_val,
+            },
+            content=q_val,
+        )
+
     return AgentTurnAction(kind="unknown_tool", args={"raw_tag": raw_tag}, content=body)
 
 
@@ -953,6 +1017,7 @@ class ProjectWorkspaceTools:
         read_only: bool = False,
         subagent_runner: Callable[[str, str, str], str] | None = None,
         ask_question_fn: Callable[[str, list[str]], str] | None = None,
+        latent_collaborate_fn: Callable[[str, str, int, str], str] | None = None,
     ) -> None:
         self.store = store
         self.root = store.workspace_root
@@ -965,6 +1030,7 @@ class ProjectWorkspaceTools:
         self.read_only = read_only
         self.subagent_runner = subagent_runner
         self.ask_question_fn = ask_question_fn
+        self.latent_collaborate_fn = latent_collaborate_fn
 
     def _resolve_safe(self, rel_path: str) -> Path | None:
         expanded = os.path.expanduser((rel_path or ".").strip())
@@ -1188,6 +1254,7 @@ class ProjectWorkspaceTools:
             "bash",
             "remember",
             "invoke_subagent",
+            "latent_collaborate",
             "ask_question",
         }:
             return (
@@ -1375,6 +1442,23 @@ class ProjectWorkspaceTools:
             if self.ask_question_fn is not None:
                 return self.ask_question_fn(q_text, opts)
             return self._default_terminal_ask_question(q_text, opts)
+
+        if action.kind == "latent_collaborate":
+            q_text = (action.content or action.args.get("query", "")).strip()
+            if not q_text:
+                return "Error: `latent_collaborate` requires a non-empty `query`."
+            mode_val = (action.args.get("mode") or "sequential").strip().lower()
+            try:
+                steps_int = max(1, min(256, int(action.args.get("latent_steps") or "16")))
+            except ValueError:
+                steps_int = 16
+            ctx_val = action.args.get("context") or ""
+            if self.latent_collaborate_fn is None:
+                return (
+                    "Error: LatentMAS collaboration is not configured. Start `hase-lora-worker --latent-model <hf_model>` "
+                    "on port 9101 and pass `--lora-worker-url http://<host>:9101` (or `--latent-model <hf_model>` locally)."
+                )
+            return self.latent_collaborate_fn(q_text, mode_val, steps_int, ctx_val)
 
         return f"Unsupported tool `{action.kind}`."
 

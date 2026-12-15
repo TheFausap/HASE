@@ -68,6 +68,7 @@ SLASH_COMMANDS = [
     "/paste",
     "/plugins",
     "/skill",
+    "/latent",
     "/fanout",
     "/ideas",
     "/pick",
@@ -229,6 +230,9 @@ class BrainstormREPL:
         shell_policy: str = "ask",
         resume_turns: int = 6,
         lora_reload_url: str | None = None,
+        lora_worker_url: str | None = None,
+        latent_model: str | None = None,
+        default_latent_steps: int = 16,
         extra_plugin_dirs: list[Path] | None = None,
         include_global_plugins: bool = True,
         ask_question_fn: Callable[[str, list[str]], str] | None = None,
@@ -244,6 +248,14 @@ class BrainstormREPL:
             include_global_plugins=include_global_plugins,
         )
         self.active_skill: PluginSkill | None = None
+        policy_worker_url = getattr(self.policy, "lora_worker_url", None)
+        self.lora_worker_url = (
+            (lora_worker_url or policy_worker_url or os.environ.get("HASE_LORA_WORKER_URL") or "").strip().rstrip("/")
+            or None
+        )
+        self.latent_model = (latent_model or os.environ.get("HASE_LATENT_MODEL") or "").strip() or None
+        self.default_latent_steps = max(1, int(default_latent_steps))
+        self._local_latent_collaborator: Any = None
         self.ws_tools = ProjectWorkspaceTools(
             self.store,
             session_id=self.session_id,
@@ -251,6 +263,7 @@ class BrainstormREPL:
             extra_read_roots=self.plugin_registry.allowed_read_roots,
             subagent_runner=self._run_goldfish_subagent,
             ask_question_fn=ask_question_fn or self._interactive_ask_question,
+            latent_collaborate_fn=self._run_latent_tool_bridge,
         )
         self.feedback = FeedbackProcessor(self.store, session_id=self.session_id)
         self.evolver = BrainstormEvolver(self.store, policy=self.policy)
@@ -313,12 +326,22 @@ class BrainstormREPL:
         self.chat_history.append({"role": "user", "content": query})
         tool_acts = [a for a in action_trace if a and a != "reply"]
         if self._uses_native_openai_tools() and tool_acts:
-            priority_order = ("write_file", "edit_file", "bash", "invoke_subagent", "ws_read", "ws_ls", "ws_grep")
+            priority_order = (
+                "write_file",
+                "edit_file",
+                "bash",
+                "latent_collaborate",
+                "invoke_subagent",
+                "ws_read",
+                "ws_ls",
+                "ws_grep",
+            )
             rep_tool = next((t for t in priority_order if t in tool_acts), tool_acts[0])
             stub_map: dict[str, dict[str, Any]] = {
                 "write_file": {"path": "[prior-turn]", "content": "[<written>]"},
                 "edit_file": {"path": "[prior-turn]", "old": "[<old>]", "new": "[<new>]"},
                 "bash": {"command": "[prior-turn]"},
+                "latent_collaborate": {"query": "[prior-turn]", "mode": "sequential"},
                 "invoke_subagent": {"name": "research", "prompt": "[prior-turn]"},
                 "ws_read": {"path": "[prior-turn]"},
                 "ws_ls": {"path": "."},
@@ -677,6 +700,78 @@ class BrainstormREPL:
             f"Reviewer failed after 1 retry: {type(last_err).__name__}: {last_err}"
         )
 
+    def run_latent_collaboration(
+        self,
+        query: str,
+        mode: str = "sequential",
+        latent_steps: int | None = None,
+        context: str = "",
+        max_new_tokens: int = 768,
+    ) -> Any:
+        """Execute LatentMAS multi-agent continuous hidden-state + KV-cache collaboration via `:9101` or local PyTorch."""
+        from hase.latent_mas import LatentMASCollaborator, RemoteLatentMASClient
+
+        steps_val = max(1, int(latent_steps if latent_steps is not None else self.default_latent_steps))
+        if self.lora_worker_url:
+            worker_key = str(getattr(self.policy, "api_key", None) or os.environ.get("STRATA_API_KEY") or "EMPTY")
+            client = RemoteLatentMASClient(
+                worker_url=self.lora_worker_url,
+                api_key=worker_key,
+                timeout=600.0,
+            )
+            return client.collaborate(
+                query=query,
+                mode=mode,
+                latent_steps=steps_val,
+                max_new_tokens=max_new_tokens,
+                temperature=0.6,
+                model_name_or_path=self.latent_model,
+                context=context,
+            )
+        if self.latent_model:
+            if (
+                self._local_latent_collaborator is None
+                or self._local_latent_collaborator.model_name_or_path != self.latent_model
+            ):
+                self._local_latent_collaborator = LatentMASCollaborator(
+                    model_name_or_path=self.latent_model
+                )
+            return self._local_latent_collaborator.collaborate(
+                query=query,
+                mode=mode,
+                latent_steps=steps_val,
+                max_new_tokens=max_new_tokens,
+                temperature=0.6,
+                context=context,
+            )
+        raise RuntimeError(
+            "LatentMAS requires either `--lora-worker-url http://<gb10-ip>:9101` (with `hase-lora-worker "
+            "--latent-model <hf_model>`) or a local `--latent-model <hf_model>` (or `HASE_LATENT_MODEL` in `.env`)."
+        )
+
+    def _run_latent_tool_bridge(
+        self, query: str, mode: str, latent_steps: int, context: str
+    ) -> str:
+        """Workspace tool bridge for `<latent_collaborate>` / `latent_collaborate(...)`."""
+        try:
+            res = self.run_latent_collaboration(
+                query=query,
+                mode=mode,
+                latent_steps=latent_steps,
+                context=context,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return f"LatentMASError: {type(exc).__name__}: {exc}"
+        chain = " -> ".join(res.agent_names) if res.mode == "sequential" else (
+            "[" + " + ".join(res.agent_names[:-1]) + f"] -> {res.agent_names[-1]}"
+        )
+        return (
+            f"=== LatentMAS Continuous Collaboration (`{res.model}` | mode=`{res.mode}`: {chain} | "
+            f"{res.total_latent_steps} latent thought steps | ~{res.estimated_text_tokens_saved} text tokens saved | "
+            f"{res.elapsed_sec:.2f}s) ===\n"
+            f"{res.final_text}"
+        )
+
     def _detect_hallucinated_execution_claim(
         self, reply_text: str, executed_actions: list[str]
     ) -> str | None:
@@ -969,7 +1064,11 @@ class BrainstormREPL:
                     obs = precomputed_subagents[idx_call]
                 else:
                     if not quiet_tools:
-                        icon = "🐟" if parsed.kind == "invoke_subagent" else "↳"
+                        icon = (
+                            "🐟"
+                            if parsed.kind == "invoke_subagent"
+                            else ("🧬" if parsed.kind == "latent_collaborate" else "↳")
+                        )
                         self.console.print(f"  [dim]{icon} \\[{parsed.kind}] {label}[/dim]")
                     obs = self.ws_tools.execute(parsed, query_context=user_query)
 
@@ -1312,6 +1411,143 @@ class BrainstormREPL:
         )
         return candidates
 
+    def handle_latent(self, arg_text: str) -> Any:
+        """Parse `/latent [seq|hier] [--steps N] <prompt>` and run LatentMAS continuous collaboration."""
+        tokens = arg_text.strip().split()
+        mode = "sequential"
+        steps = self.default_latent_steps
+
+        idx = 0
+        while idx < len(tokens):
+            tok_low = tokens[idx].lower()
+            if idx == 0 and tok_low in {"seq", "sequential", "hier", "hierarchical"}:
+                mode = "hierarchical" if tok_low.startswith("hier") else "sequential"
+                idx += 1
+                continue
+            if tok_low in {"--steps", "-m"} and idx + 1 < len(tokens) and tokens[idx + 1].isdigit():
+                steps = max(1, min(256, int(tokens[idx + 1])))
+                idx += 2
+                continue
+            if tok_low.startswith("--steps=") and tok_low.split("=", 1)[1].isdigit():
+                steps = max(1, min(256, int(tok_low.split("=", 1)[1])))
+                idx += 1
+                continue
+            break
+
+        prompt = " ".join(tokens[idx:]).strip()
+        if not prompt:
+            self.console.print(
+                "[red]Usage: `/latent [seq|hier] [--steps N] <question or design problem>`[/red]"
+            )
+            return None
+
+        # Provide recent conversation summary as optional context when available
+        recent_ctx = ""
+        if self.last_episode is not None:
+            recent_ctx = (
+                f"Prior user turn: {self.last_episode.query[:400]}\n"
+                f"Prior assistant summary: {self.last_episode.response[:800]}"
+            )
+
+        target_desc = (
+            f"worker `{self.lora_worker_url}`"
+            if self.lora_worker_url
+            else f"local PyTorch `{self.latent_model or 'unconfigured'}`"
+        )
+        self.console.print(
+            f"[cyan]🧬 Running LatentMAS `{mode}` collaboration ({steps} continuous latent steps/agent on {target_desc})...[/cyan]"
+        )
+        try:
+            if self.console.is_terminal:
+                with self.console.status(
+                    f"[magenta]Stepping continuous hidden states & KV-cache ({mode})...[/magenta]",
+                    spinner="dots",
+                ):
+                    res = self.run_latent_collaboration(
+                        query=prompt,
+                        mode=mode,
+                        latent_steps=steps,
+                        context=recent_ctx,
+                    )
+            else:
+                res = self.run_latent_collaboration(
+                    query=prompt,
+                    mode=mode,
+                    latent_steps=steps,
+                    context=recent_ctx,
+                )
+        except Exception as exc:  # noqa: BLE001
+            self.console.print(f"[red]LatentMAS error: {exc}[/red]")
+            return None
+
+        reply_md = res.final_text.strip() or "(Empty Judger output)"
+        actions = ["latent_collaborate", "reply"]
+        proxy_score, reasons, _ = self.store.run_critic(prompt, reply_md, action_trace=actions)
+        lens_label = f"LatentMAS-{res.mode}"
+        self.neural_head._load_if_exists()
+        v_phi = self.neural_head.score_candidate(prompt, reply_md, lens_label)
+        ep_id = f"ep_{int(time.time() * 1000)}"
+
+        ep = EpisodeRecord(
+            episode_id=ep_id,
+            session_id=self.session_id,
+            query=prompt,
+            response=reply_md,
+            action_trace=actions,
+            proxy_score=proxy_score,
+            lens=lens_label,
+            group_id=ep_id,
+        )
+        self.store.add_episode(ep)
+        self.store.add_trajectory(
+            LoggedTrajectory(
+                episode_id=ep_id,
+                group_id=ep_id,
+                session_id=self.session_id,
+                query=prompt,
+                lens=lens_label,
+                steps=[
+                    {
+                        "prompt_messages": [{"role": "user", "content": prompt}],
+                        "assistant_text": reply_md,
+                    }
+                ],
+                final_response=reply_md,
+                proxy_score=proxy_score,
+            )
+        )
+        self.last_episode = ep
+        self._append_turn_to_chat_history(
+            query=prompt,
+            reply_md=reply_md,
+            action_trace=actions,
+            turn_id=ep_id,
+        )
+
+        topo = (
+            " → ".join(res.agent_names)
+            if res.mode == "sequential"
+            else ("[" + " + ".join(res.agent_names[:-1]) + f"] → {res.agent_names[-1]}")
+        )
+        nh_tag = f" | Policy V_φ: {v_phi:.2f}" if self.neural_head.is_trained else ""
+        subtitle = (
+            f"[dim]{res.total_latent_steps} latent steps (~{res.estimated_text_tokens_saved} tok saved, "
+            f"{res.elapsed_sec:.2f}s) | Critic E_loc: {proxy_score:.2f}{nh_tag}[/dim]"
+        )
+        self.console.print(
+            Panel(
+                Markdown(reply_md),
+                title=f"[bold magenta]🧬 LatentMAS ({res.mode}: {topo} • `{res.model}`)[/bold magenta]",
+                subtitle=subtitle,
+                border_style="magenta",
+            )
+        )
+        if reasons:
+            self._print_full_critic_reasons(
+                proxy_score, v_phi if self.neural_head.is_trained else None, reasons
+            )
+        return res
+
     def _run_evolve_with_progress(self, lora_model: str | None = None) -> EvolutionReport:
         """Run `evolver.evolve()` with a live Rich progress bar, elapsed timer, and streaming logs."""
         progress = Progress(
@@ -1424,6 +1660,10 @@ class BrainstormREPL:
 
         if cmd in {"/fanout", "/ideas"}:
             self.handle_fanout(arg)
+            return True
+
+        if cmd == "/latent":
+            self.handle_latent(arg)
             return True
 
         if cmd == "/pick":
@@ -1857,6 +2097,15 @@ class BrainstormREPL:
                 "Exported (`adapter_model.safetensors`)" if has_lora else "None yet (`/train-lora`)",
             )
         tbl.add_row("Active GRPO Priors (`.hase/priors.json`)", str(len(priors)))
+        if self.lora_worker_url:
+            lat_lbl = f"Worker `{self.lora_worker_url}/latent_collaborate`" + (
+                f" (model override `{self.latent_model}`)" if self.latent_model else ""
+            )
+        elif self.latent_model:
+            lat_lbl = f"Local PyTorch `{self.latent_model}` ({self.default_latent_steps} steps/agent)"
+        else:
+            lat_lbl = "Standby (pass `--lora-worker-url http://<host>:9101` or `--latent-model <hf_id>`)"
+        tbl.add_row("LatentMAS Collaborator (`/latent`)", lat_lbl)
         tbl.add_row(
             "Loaded Plugins / Skills / Subagents",
             f"{len(self.plugin_registry.plugins)} plugins, "
@@ -1918,6 +2167,7 @@ class BrainstormREPL:
 - `/paste`: Dedicated multi-line block mode where `Enter` adds newlines until a line with `END` / `EOF` (or `Ctrl-D`).
 - `/plugins` | `/skill [off|<name>]`: List installed plugins (such as **EGM** `/egm-brainstorm`, `/egm-draft`, `/egm-review`, `/egm-drift-report`, `/egm-lite`) and fresh-context Goldfish subagents, or inspect/exit the active skill workflow.
 - `/fanout [2..4] <prompt>` (or `/ideas`): Generate multiple angles ranked by `critic.py` + `PolicyValueNet V_φ`.
+- `/latent [seq|hier] [--steps N] <prompt>`: Run LatentMAS continuous hidden-state + KV-cache multi-agent deliberation on the `:9101` PyTorch worker (`seq`: `Planner→Critic→Refiner→Judger`; `hier`: isolated specialists spliced into `Judger`).
 - `/pick <idx> [why]`: Adopt a `/fanout` option; logs a pairwise mismatch if your pick beats the top rank.
 - `/mistake [why]` | `/good [note]`: Explicitly score the previous turn ($E_{\\text{real}} \\in \\{0, 1\\}$).
 - `/evolve [optional_hf_model_for_lora]`: Run HASE co-evolution (`critic.py` semantic repair -> held-out replay validation on `memory_tools.py`/`prompt.md` -> PyTorch `neural_head.pt` -> GRPO priors).

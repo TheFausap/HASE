@@ -59,6 +59,7 @@ from hase.backends.base import PolicyTurnOutput
 from hase.backends.strata_api import StrataAPIBackend, _load_dotenv_fallbacks
 from hase.backends.torch_grpo import TinyCausalLM, _ByteTokenizer
 from hase.grpo import grpo_surrogate_loss
+from hase.latent_mas import LatentMASCollaborator, LatentMASResult, RemoteLatentMASClient
 from hase.types import Trajectory
 
 
@@ -621,6 +622,7 @@ class VLLMSleepWakeLoRABackend(StrataAPIBackend):
         offload_to_cpu_after_step: bool = True,
         adapter_sync_cmd: str | None = None,
         lora_worker_url: str | None = None,
+        latent_model_name_or_path: str | None = None,
         freeze_policy: bool = False,
         timeout: float = 300.0,
         on_status: Callable[[str], None] | None = None,
@@ -657,6 +659,12 @@ class VLLMSleepWakeLoRABackend(StrataAPIBackend):
             or file_env.get("HASE_LORA_WORKER_URL")
         )
         self.lora_worker_url = resolved_worker.rstrip("/") if resolved_worker else None
+        self.latent_model_name = (
+            latent_model_name_or_path
+            or os.environ.get("HASE_LATENT_MODEL")
+            or file_env.get("HASE_LATENT_MODEL")
+        )
+        self._local_latent_collaborator: LatentMASCollaborator | None = None
         self.adapter_loaded_on_vllm = False
         self.use_online_adapter = True
         self.base_model_id: str | None = None
@@ -836,20 +844,68 @@ class VLLMSleepWakeLoRABackend(StrataAPIBackend):
         turn_batch = self._extract_turn_batch(trajectories)
         return self.update_from_turn_batch(turn_batch)
 
+    def latent_collaborate(
+        self,
+        query: str,
+        context: str = "",
+        mode: str = "sequential",
+        latent_steps: int = 16,
+        agents: list[dict[str, Any]] | None = None,
+        max_new_tokens: int = 1024,
+        temperature: float = 0.3,
+    ) -> LatentMASResult:
+        """Run training-free LatentMAS collaboration via `:9101` GB10 worker or local PyTorch model."""
+        if self.lora_worker_url:
+            client = RemoteLatentMASClient(
+                worker_url=self.lora_worker_url,
+                api_key=self.api_key,
+                timeout=self.timeout,
+            )
+            return client.collaborate(
+                query=query,
+                context=context,
+                mode=mode,
+                latent_steps=latent_steps,
+                agents=agents,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+            )
+        model_target = self.latent_model_name or (
+            self.updater.model_name if self.updater is not None else self.requested_model
+        )
+        if self._local_latent_collaborator is None:
+            self._local_latent_collaborator = LatentMASCollaborator(
+                model_name_or_path=model_target,
+                default_latent_steps=latent_steps,
+            )
+        return self._local_latent_collaborator.collaborate(
+            query=query,
+            context=context,
+            mode=mode,
+            latent_steps=latent_steps,
+            agents=agents,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+        )
+
 
 class LoRAWorkerHTTPServer:
-    """Optional zero-SSH HTTP micro-worker for running on the vLLM host when HASE runs remotely."""
+    """Zero-SSH HTTP worker on port 9101 serving BOTH Online Sleep/Wake LoRA GRPO and LatentMAS."""
 
     def __init__(
         self,
         controller: VLLMSleepWakeController,
         updater: OnlineLoRAGRPOUpdater,
+        latent_collaborator: LatentMASCollaborator | None = None,
+        sleep_vllm_for_latent: bool = False,
         host: str = "0.0.0.0",
         port: int = 9101,
         api_key: str | None = None,
     ) -> None:
         self.controller = controller
         self.updater = updater
+        self.latent_collaborator = latent_collaborator
+        self.sleep_vllm_for_latent = sleep_vllm_for_latent
         self.host = host
         self.port = port
         self.api_key = api_key
@@ -878,6 +934,7 @@ class LoRAWorkerHTTPServer:
 
             def do_GET(self) -> None:  # noqa: N802
                 if self.path == "/health":
+                    lc = outer.latent_collaborator
                     self._send_json(
                         200,
                         {
@@ -885,6 +942,12 @@ class LoRAWorkerHTTPServer:
                             "base_model": outer.updater.model_name,
                             "step": outer.updater.step_index,
                             "adapter_dir": str(outer.updater.adapter_output_dir),
+                            "latent_mas": {
+                                "enabled": lc is not None,
+                                "model": lc.model_name if lc is not None else None,
+                                "loaded": lc.is_loaded if lc is not None else False,
+                                "sleep_vllm_for_latent": outer.sleep_vllm_for_latent,
+                            },
                         },
                     )
                     return
@@ -894,11 +957,71 @@ class LoRAWorkerHTTPServer:
                 if not self._check_auth():
                     self._send_json(401, {"error": "unauthorized"})
                     return
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+
+                if self.path == "/latent_collaborate":
+                    lc = outer.latent_collaborator
+                    if lc is None:
+                        req_m = str(body.get("model") or "").strip()
+                        if req_m:
+                            lc = LatentMASCollaborator(model_name_or_path=req_m)
+                            outer.latent_collaborator = lc
+                        else:
+                            self._send_json(
+                                400,
+                                {
+                                    "ok": False,
+                                    "error": (
+                                        "LatentMAS collaborator model not configured on worker. "
+                                        "Start `hase-lora-worker` with `--latent-model <HF_MODEL_ID>` "
+                                        "(e.g. `Qwen/Qwen3-4B` or `Qwen/Qwen3-8B`)."
+                                    ),
+                                },
+                            )
+                            return
+
+                    need_sleep = bool(
+                        body.get("sleep_vllm", outer.sleep_vllm_for_latent)
+                    )
+                    try:
+                        if need_sleep:
+                            outer.controller.sleep(level=1, mode="wait")
+                        try:
+                            res = lc.collaborate(
+                                query=str(body.get("query") or ""),
+                                context=str(body.get("context") or ""),
+                                mode=str(body.get("mode") or "sequential"),
+                                latent_steps=int(
+                                    body.get("latent_steps") or lc.default_latent_steps
+                                ),
+                                agents=body.get("agents"),
+                                max_new_tokens=int(body.get("max_new_tokens") or 1024),
+                                temperature=float(
+                                    0.3
+                                    if body.get("temperature") is None
+                                    else body["temperature"]
+                                ),
+                            )
+                        finally:
+                            if need_sleep:
+                                if lc.model is not None and lc.device.type == "cuda":
+                                    lc.model.to("cpu")
+                                    lc._loaded = False
+                                    gc.collect()
+                                    if torch.cuda.is_available():
+                                        torch.cuda.empty_cache()
+                                outer.controller.wake_up()
+                        self._send_json(200, res.to_dict())
+                    except Exception as exc:  # noqa: BLE001
+                        self._send_json(
+                            500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                        )
+                    return
+
                 if self.path != "/step":
                     self._send_json(404, {"error": "not_found"})
                     return
-                length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                 turn_batch = body.get("turn_batch") or []
                 adapter_name = str(body.get("adapter_name") or "hase-online-lora")
                 vllm_path = str(
@@ -907,6 +1030,7 @@ class LoRAWorkerHTTPServer:
                 sleep_level = int(body.get("sleep_level") or 1)
                 already_loaded = bool(body.get("already_loaded", False))
 
+                # If an always-resident CUDA latent collaborator is loaded, keep it untouched on GB10 (128GB)
                 sleep_info = outer.controller.sleep(level=sleep_level, mode="wait")
                 try:
                     metrics = outer.updater.step_on_turn_batch(turn_batch)
@@ -931,10 +1055,15 @@ class LoRAWorkerHTTPServer:
 
     def serve_forever(self) -> None:
         srv = self._httpd or self.build_server()
+        lc_str = (
+            f", latent_mas={self.latent_collaborator.model_name}"
+            if self.latent_collaborator is not None
+            else ""
+        )
         print(
             f"[hase-lora-worker] Listening on http://{self.host}:{self.port} "
-            f"(vLLM={self.controller.v1_url}, model={self.updater.model_name}, "
-            f"adapter_dir={self.updater.adapter_output_dir})",
+            f"(vLLM={self.controller.v1_url}, lora_model={self.updater.model_name}, "
+            f"adapter_dir={self.updater.adapter_output_dir}{lc_str})",
             flush=True,
         )
         srv.serve_forever()
@@ -984,6 +1113,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--alpha", type=int, default=16, help="LoRA alpha")
     parser.add_argument("--lr", type=float, default=1e-4, help="LoRA AdamW learning rate")
     parser.add_argument("--ppo-epochs", type=int, default=2, help="PPO/GRPO epochs per sleep cycle")
+    parser.add_argument(
+        "--latent-model",
+        default=os.environ.get("HASE_LATENT_MODEL") or file_env.get("HASE_LATENT_MODEL"),
+        help="Optional HF model ID/path (e.g. 'Qwen/Qwen3-4B', 'Qwen/Qwen3-8B', or 'tiny') for live LatentMAS collaboration on /latent_collaborate",
+    )
+    parser.add_argument(
+        "--latent-device",
+        default=None,
+        help="PyTorch device for LatentMAS collaborator (defaults to 'cuda' if available)",
+    )
+    parser.add_argument(
+        "--latent-steps",
+        type=int,
+        default=16,
+        help="Default auto-regressive continuous latent thought steps per upstream agent (default: 16)",
+    )
+    parser.add_argument(
+        "--preload-latent",
+        action="store_true",
+        help="Eagerly load `--latent-model` and compute W_a at worker startup",
+    )
+    parser.add_argument(
+        "--sleep-vllm-for-latent",
+        action="store_true",
+        help="Put vLLM to sleep during `/latent_collaborate` calls (only needed if `--latent-model` is too large to coexist with vLLM in GPU memory)",
+    )
     args = parser.parse_args(argv)
 
     controller = VLLMSleepWakeController(base_url=args.vllm_url, api_key=args.api_key)
@@ -996,9 +1151,20 @@ def main(argv: list[str] | None = None) -> int:
         lr=args.lr,
         ppo_epochs=args.ppo_epochs,
     )
+    latent_collab: LatentMASCollaborator | None = None
+    if args.latent_model:
+        latent_collab = LatentMASCollaborator(
+            model_name_or_path=args.latent_model,
+            device=args.latent_device or args.device,
+            default_latent_steps=args.latent_steps,
+            lazy_load=not args.preload_latent,
+        )
+
     worker = LoRAWorkerHTTPServer(
         controller=controller,
         updater=updater,
+        latent_collaborator=latent_collab,
+        sleep_vllm_for_latent=args.sleep_vllm_for_latent,
         host=args.host,
         port=args.port,
         api_key=args.api_key,

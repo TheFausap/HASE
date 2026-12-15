@@ -145,9 +145,12 @@ Why port `9101` exists: vLLM on `:9100` exposes `/sleep`, `/wake_up`, and `/v1/l
      --api-key "$STRATA_API_KEY" \
      --model Qwen/Qwen4-35B-A3B-FP8 \
      --adapter-dir /shared/lora \
-     --rank 8 --alpha 16 --lr 1e-4
+     --rank 8 --alpha 16 --lr 1e-4 \
+     --latent-model Qwen/Qwen3-4B \
+     --latent-steps 16 \
+     --preload-latent
    ```
-   *(Once installed via `pip install -e .`, `.venv/bin/hase-lora-worker ...` is an equivalent shortcut.)*
+   *(Once installed via `pip install -e .`, `.venv/bin/hase-lora-worker ...` is an equivalent shortcut. Passing `--latent-model` also enables training-free **LatentMAS** continuous multi-agent collaboration on `POST :9101/latent_collaborate`; on 128 GB unified-memory hosts such as NVIDIA GB10, a 4B–8B `bfloat16` PyTorch collaborator stays resident alongside `:9100` vLLM without sleeping vLLM! Pass `--sleep-vllm-for-latent` only if you configure a large 35B+ `--latent-model`.)*
 
 2. **On your client workstation** (runs the sandbox rollouts against `:9100` and delegates only the end-of-epoch gradient step over HTTP JSON to `:9101/step`):
    ```bash
@@ -179,6 +182,13 @@ At the end of every GRPO epoch (`Algorithm 1, Line 12`), both Mode A and Mode B 
 2. **PyTorch LoRA GRPO Step**: Computes zero-copy reference log-probs (`disable_lora`), optimizes `grpo_surrogate_loss` with entropic adaptive-$\beta$ advantages, atomically writes `adapter_model.safetensors` + `adapter_config.json`, and offloads PyTorch tensors back to CPU (`torch.cuda.empty_cache()`) before waking vLLM.
 3. **Guaranteed `POST /wake_up`**: Wrapped in `try ... finally` so vLLM is never left asleep even if an error occurs mid-step.
 4. **`POST /reset_prefix_cache` + `POST /v1/load_lora_adapter`**: Hot-loads the adapter (`load_inplace=False` on Epoch 0, `load_inplace=True` on subsequent epochs, with automatic `unload -> load` fallback), and routes all subsequent `/v1/chat/completions` rollouts to `model="hase-online-lora"`.
+
+### Continuous Multi-Agent Latent Collaboration on Port `9101` (`LatentMAS`, `arXiv:2511.20639`)
+`hase-lora-worker` (`:9101`) also embeds `LatentMASCollaborator` (`hase/latent_mas.py`), bringing training-free continuous hidden-state and layer-wise KV-cache multi-agent collaboration (`Gen-Verse/LatentMAS`) to both `--backend strata` and `--backend vllm_lora`:
+- **Closed-Form Input-Output Ridge Alignment ($W_a$)**: Computes $W_a = (W_{\text{out}}^\top W_{\text{out}} + \lambda I)^{-1} W_{\text{out}}^\top W_{\text{in}}$ in `float32` and projects each continuous thought step $e_{t+1} = \frac{h_t W_a}{\|h_t W_a\|_2} \cdot \mathbb{E}[\|W_{\text{in}}[v]\|_2]$ onto the input-embedding norm sphere to prevent multi-step drift.
+- **Sequential LatentMAS (`/latent seq [--steps N] <prompt>`)**: Runs `Planner → Critic → Refiner → Judger`, transferring layer-wise `past_key_values` (`DynamicCache`) directly across agents and decoding text tokens only once at `Judger`.
+- **Hierarchical LatentMAS (`/latent hier [--steps N] <prompt>`)**: Runs isolated fresh-context specialists (`FirstPrinciples`, `AdversarialAuditor`, `SystemsPragmatist`, preserving EGM Goldfish isolation) and splices their aligned continuous thought matrices $E^{(k)} \in \mathbb{R}^{m \times d}$ directly into `Judger`'s `inputs_embeds` prefill.
+- **Agent Tool & REPL Access**: In `hase-chat` (with `--lora-worker-url http://<vllm-host-ip>:9101` or `HASE_LORA_WORKER_URL` in `.env`, or local `--latent-model`), invoke `/latent [seq|hier] [--steps 16] <question>` directly or let the Elephant agent call the `latent_collaborate` tool mid-trajectory.
 
 ---
 
@@ -222,5 +232,5 @@ git clone https://github.com/google/elephant-goldfish-model ~/.gemini/config/plu
 .venv/bin/hase-lora --workspace /path/to/your/project --model gpt2 --rank 8 --epochs 3
 ```
 
-Key REPL features & slash commands: multi-line copy/paste at `🧠 you>` (bracketed + burst paste, `Alt+Enter`/`Ctrl+J`, trailing `\`, `"""..."""`, or `/paste`), `/plugins`, `/skill [off|<name>]`, `/egm-brainstorm`, `/egm-draft`, `/egm-review`, `/fanout`, `/pick`, `/mistake`, `/good`, `/evolve [optional_lora_model]`, `/train-lora [model]`, `/history`, `/remember`, `/shell`, `/harness`, `/memories`, `/mismatches`, `/save <file.md>`, `/notes`, `/rollback`, `/status`, `/help`, `/quit`.
+Key REPL features & slash commands: multi-line copy/paste at `🧠 you>` (bracketed + burst paste, `Alt+Enter`/`Ctrl+J`, trailing `\`, `"""..."""`, or `/paste`), `/plugins`, `/skill [off|<name>]`, `/egm-brainstorm`, `/egm-draft`, `/egm-review`, `/fanout`, `/latent [seq|hier] [--steps N]`, `/pick`, `/mistake`, `/good`, `/evolve [optional_lora_model]`, `/train-lora [model]`, `/history`, `/remember`, `/shell`, `/harness`, `/memories`, `/mismatches`, `/save <file.md>`, `/notes`, `/rollback`, `/status`, `/help`, `/quit`.
 
