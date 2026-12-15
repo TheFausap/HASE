@@ -622,6 +622,7 @@ class VLLMSleepWakeLoRABackend(StrataAPIBackend):
         adapter_sync_cmd: str | None = None,
         lora_worker_url: str | None = None,
         freeze_policy: bool = False,
+        timeout: float = 300.0,
         on_status: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(
@@ -629,21 +630,35 @@ class VLLMSleepWakeLoRABackend(StrataAPIBackend):
             api_key=api_key,
             model=model,
             freeze_policy=freeze_policy,
+            timeout=timeout,
             on_status=on_status,
         )
+        self.request_logprobs = True
+        file_env = _load_dotenv_fallbacks()
         self.controller = VLLMSleepWakeController(
             base_url=self.base_url,
             api_key=self.api_key,
             on_status=on_status,
         )
         self.adapter_dir = Path(adapter_dir).resolve()
-        # Path as seen inside vLLM (defaults to local `adapter_dir` when co-located, or container mount path)
-        self.vllm_adapter_path = str(vllm_adapter_path or self.adapter_dir)
+        resolved_vllm_path = (
+            vllm_adapter_path
+            or os.environ.get("HASE_VLLM_LORA_PATH")
+            or file_env.get("HASE_VLLM_LORA_PATH")
+            or str(self.adapter_dir)
+        )
+        self.vllm_adapter_path = str(resolved_vllm_path)
         self.adapter_name = adapter_name
         self.sleep_level = sleep_level
         self.adapter_sync_cmd = adapter_sync_cmd
-        self.lora_worker_url = lora_worker_url.rstrip("/") if lora_worker_url else None
+        resolved_worker = (
+            lora_worker_url
+            or os.environ.get("HASE_LORA_WORKER_URL")
+            or file_env.get("HASE_LORA_WORKER_URL")
+        )
+        self.lora_worker_url = resolved_worker.rstrip("/") if resolved_worker else None
         self.adapter_loaded_on_vllm = False
+        self.use_online_adapter = True
         self.base_model_id: str | None = None
 
         train_model_id = lora_model_name_or_path or self.requested_model
@@ -680,116 +695,31 @@ class VLLMSleepWakeLoRABackend(StrataAPIBackend):
         return self.base_model_id
 
     def resolve_model(self, force_refresh: bool = False) -> str:
-        """Route rollouts to `self.adapter_name` once hot-loaded on vLLM, else base model."""
+        """Route rollouts/chat turns to `self.adapter_name` once hot-loaded on vLLM, else base model."""
         base_id = self.resolve_base_model()
-        if self.adapter_loaded_on_vllm and not self.freeze_policy:
+        if self.adapter_loaded_on_vllm and self.use_online_adapter and not self.freeze_policy:
             self.resolved_model = self.adapter_name
             return self.adapter_name
         self.resolved_model = base_id
         return base_id
 
-    def generate_turn(
-        self,
-        messages: list[dict[str, str]],
-        temperature: float = 0.7,
-        max_tokens: int = 4096,
-        enable_thinking: bool = True,
-        tools: list[dict[str, Any]] | None = None,
-    ) -> PolicyTurnOutput:
-        """Generate turn via vLLM while capturing token counts and behavior-policy token logprobs."""
-        model_id = self.resolve_model()
-        payload: dict[str, Any] = {
-            "model": model_id,
-            "messages": [dict(m) for m in messages],
-            "temperature": float(temperature),
-            "max_tokens": int(max_tokens),
-            "logprobs": True,
-            "chat_template_kwargs": {"enable_thinking": bool(enable_thinking)},
-        }
-        if tools and self._supports_native_tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
+    def set_model(self, model_name: str) -> str:
+        """Allow `/model` in `hase-chat` to toggle between the online LoRA adapter and base model."""
+        if model_name == self.adapter_name and self.adapter_loaded_on_vllm:
+            self.use_online_adapter = True
+            self.resolved_model = self.adapter_name
+            return self.adapter_name
+        self.use_online_adapter = False
+        self.base_model_id = None
+        self.requested_model = model_name
+        return self.resolve_base_model()
 
-        resp = requests.post(
-            f"{self.base_url}/chat/completions",
-            headers=self._headers(),
-            json=payload,
-            timeout=(self.connect_timeout, self.timeout),
-        )
-        if resp.status_code >= 400:
-            # Delegate any transient / overflow / fallback recovery to StrataAPIBackend.generate_turn
-            return super().generate_turn(
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                enable_thinking=enable_thinking,
-                tools=tools,
-            )
-
-        data = resp.json()
-        choice_entry = data["choices"][0]
-        finish_reason = str(choice_entry.get("finish_reason") or "")
-        msg = choice_entry["message"]
-        raw_prose = msg.get("content") or ""
-        content = raw_prose
-        reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
-
-        # Extract behavior-policy token logprobs when returned by vLLM
-        token_lps: list[float] | None = None
-        lp_obj = choice_entry.get("logprobs")
-        if isinstance(lp_obj, dict) and isinstance(lp_obj.get("content"), list):
-            extracted = [
-                float(tok["logprob"])
-                for tok in lp_obj["content"]
-                if isinstance(tok, dict) and "logprob" in tok
-            ]
-            if extracted:
-                token_lps = extracted
-
-        # Extract token counts from `usage` for Appendix D 22,000-token cap enforcement
-        usage = data.get("usage") or {}
-        p_tok_count = int(usage.get("prompt_tokens") or 0)
-        c_tok_count = int(usage.get("completion_tokens") or (len(token_lps) if token_lps else 0))
-
-        tool_calls = msg.get("tool_calls") or []
-        structured_calls: list[dict[str, Any]] = []
-        if tool_calls:
-            tc_blocks: list[str] = []
-            for tc in tool_calls:
-                fn_obj = tc.get("function") or {}
-                fn_name = fn_obj.get("name") or ""
-                raw_args = fn_obj.get("arguments") or "{}"
-                try:
-                    parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                except json.JSONDecodeError:
-                    parsed_args = {"content": str(raw_args)}
-                if not isinstance(parsed_args, dict):
-                    parsed_args = {"content": str(parsed_args)}
-                structured_calls.append(
-                    {"id": tc.get("id") or "", "name": fn_name, "arguments": parsed_args}
-                )
-                param_lines = "".join(
-                    f"<parameter={k}>{json.dumps(v) if isinstance(v, (dict, list)) else v}</parameter>"
-                    for k, v in parsed_args.items()
-                )
-                tc_blocks.append(
-                    f"<tool_call><function={fn_name}>{param_lines}</function></tool_call>"
-                )
-            content = (content + "\n" + "\n".join(tc_blocks)).strip()
-
-        if not content.strip() and reasoning.strip():
-            content = reasoning
-
-        return PolicyTurnOutput(
-            text=content,
-            reasoning_content=reasoning,
-            prompt_token_ids=[0] * p_tok_count if p_tok_count > 0 else None,
-            response_token_ids=[0] * c_tok_count if c_tok_count > 0 else None,
-            token_logprobs=token_lps,
-            tool_calls=structured_calls or None,
-            raw_content=raw_prose,
-            finish_reason=finish_reason,
-        )
+    def deactivate_online_adapter(self) -> str:
+        """Revert active inference routing back to the base model (e.g., on `/rollback`)."""
+        self.use_online_adapter = False
+        base_id = self.resolve_base_model()
+        self.resolved_model = base_id
+        return base_id
 
     @staticmethod
     def _extract_turn_batch(trajectories: list[Trajectory]) -> list[dict[str, Any]]:
@@ -815,17 +745,22 @@ class VLLMSleepWakeLoRABackend(StrataAPIBackend):
                 running_msgs.append({"role": "assistant", "content": turn.assistant_response})
         return batch
 
-    def update_policy(self, trajectories: list[Trajectory]) -> dict[str, Any]:
+    def update_from_turn_batch(self, turn_batch: list[dict[str, Any]]) -> dict[str, Any]:
         """Execute online vLLM `/sleep` -> PyTorch LoRA GRPO step -> `/wake_up` -> `/v1/load_lora_adapter`."""
-        if self.freeze_policy or not trajectories:
+        if self.freeze_policy:
             return {"updated": False, "mode": "frozen"}
-
-        turn_batch = self._extract_turn_batch(trajectories)
         if not turn_batch:
-            return {"updated": False, "mode": "vllm_sleep_wake_lora_grpo", "reason": "zero_advantage_variance"}
+            return {
+                "updated": False,
+                "mode": "vllm_sleep_wake_lora_grpo",
+                "reason": "zero_advantage_variance",
+            }
 
         # Mode B: Delegate to Zero-SSH HTTP Worker on the vLLM host (`--lora-worker-url`)
         if self.lora_worker_url:
+            self._emit_status(
+                f"[vLLM-LoRA] Sending {len(turn_batch)} advantage-weighted turns to `{self.lora_worker_url}/step`..."
+            )
             resp = requests.post(
                 f"{self.lora_worker_url}/step",
                 headers=self._headers(),
@@ -842,6 +777,7 @@ class VLLMSleepWakeLoRABackend(StrataAPIBackend):
             res = resp.json()
             if res.get("updated") and res.get("lora_reload", {}).get("ok"):
                 self.adapter_loaded_on_vllm = True
+                self.use_online_adapter = True
                 self.resolved_model = self.adapter_name
             return res
 
@@ -889,8 +825,16 @@ class VLLMSleepWakeLoRABackend(StrataAPIBackend):
         train_metrics["lora_reload"] = reload_info
         if reload_info.get("ok"):
             self.adapter_loaded_on_vllm = True
+            self.use_online_adapter = True
             self.resolved_model = self.adapter_name
         return train_metrics
+
+    def update_policy(self, trajectories: list[Trajectory]) -> dict[str, Any]:
+        """HASEOrchestrator hook converting rollout `Trajectory` objects into an online LoRA update."""
+        if self.freeze_policy or not trajectories:
+            return {"updated": False, "mode": "frozen"}
+        turn_batch = self._extract_turn_batch(trajectories)
+        return self.update_from_turn_batch(turn_batch)
 
 
 class LoRAWorkerHTTPServer:

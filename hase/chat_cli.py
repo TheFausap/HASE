@@ -8,6 +8,7 @@ from pathlib import Path
 from hase.agent.repl import BrainstormREPL
 from hase.backends.strata_api import StrataAPIBackend
 from hase.backends.torch_grpo import TorchGRPOBackend
+from hase.backends.vllm_sleep_lora import VLLMSleepWakeLoRABackend
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -21,14 +22,54 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--backend",
-        choices=["strata", "torch"],
+        choices=["strata", "vllm_lora", "torch"],
         default="strata",
-        help="LLM policy backend (default: strata)",
+        help="LLM policy backend (`strata`, `vllm_lora` for online sleep/wake LoRA co-evolution, or `torch`)",
     )
-    parser.add_argument("--strata-url", default=None, help="OpenAI-compatible Strata base URL")
-    parser.add_argument("--strata-key", default=None, help="Strata API key")
-    parser.add_argument("--strata-model", default="qwen3.8-flash-next", help="Model ID on Strata")
+    parser.add_argument("--strata-url", default=None, help="OpenAI-compatible vLLM / Strata base URL")
+    parser.add_argument("--strata-key", default=None, help="vLLM / Strata API key")
+    parser.add_argument("--strata-model", default=None, help="Model ID on vLLM / Strata (defaults to STRATA_MODEL/.env)")
     parser.add_argument("--torch-model", default="tiny", help="Local HF model path or 'tiny'")
+    parser.add_argument(
+        "--lora-model",
+        default=None,
+        help="HF model ID/path (or 'tiny') for online vLLM sleep/wake LoRA training (`--backend vllm_lora`)",
+    )
+    parser.add_argument("--lora-rank", type=int, default=8, help="LoRA rank r (`--backend vllm_lora`)")
+    parser.add_argument("--lora-alpha", type=int, default=16, help="LoRA alpha (`--backend vllm_lora`)")
+    parser.add_argument("--lora-lr", type=float, default=1e-4, help="LoRA learning rate (`--backend vllm_lora`)")
+    parser.add_argument(
+        "--lora-device",
+        default=None,
+        help="PyTorch training device for co-located `--backend vllm_lora` ('cuda' or 'cpu')",
+    )
+    parser.add_argument(
+        "--lora-adapter-name",
+        default="hase-online-lora",
+        help="Dynamic LoRA adapter name registered on vLLM (`--backend vllm_lora`)",
+    )
+    parser.add_argument(
+        "--vllm-lora-path",
+        default=None,
+        help="Adapter directory path as mounted inside vLLM container (or HASE_VLLM_LORA_PATH in .env)",
+    )
+    parser.add_argument(
+        "--sleep-level",
+        type=int,
+        choices=[1, 2],
+        default=1,
+        help="vLLM `/sleep` offload level during `--backend vllm_lora` updates (default: 1)",
+    )
+    parser.add_argument(
+        "--adapter-sync-cmd",
+        default=None,
+        help="Optional shell command hook to sync adapter dir before `/v1/load_lora_adapter`",
+    )
+    parser.add_argument(
+        "--lora-worker-url",
+        default=None,
+        help="Optional zero-SSH HTTP `hase-lora-worker` URL on the vLLM host (e.g. http://<vllm-ip>:9101)",
+    )
     parser.add_argument(
         "--fanout",
         type=int,
@@ -61,7 +102,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--freeze-policy",
         action="store_true",
-        help="Disable GRPO behavioral prior updates (evolve `.hase/` harness only)",
+        help="Disable GRPO behavioral prior & LoRA updates (evolve `.hase/` harness only)",
     )
     parser.add_argument(
         "--auto-evolve",
@@ -86,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--lora-reload-url",
         default=None,
-        help="Optional vLLM / llama-server / Strata webhook URL to hot-reload exported LoRA adapters",
+        help="Optional vLLM / llama-server / Strata webhook URL to hot-reload offline exported LoRA adapters",
     )
     parser.add_argument(
         "--plugin-dir",
@@ -96,7 +137,28 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if args.backend == "strata":
+    ws_root = Path(args.workspace).resolve()
+    if args.backend == "vllm_lora":
+        default_adapter_dir = ws_root / ".hase" / "adapters" / "latest"
+        policy = VLLMSleepWakeLoRABackend(
+            base_url=args.strata_url,
+            api_key=args.strata_key,
+            model=args.strata_model,
+            lora_model_name_or_path=args.lora_model,
+            adapter_dir=default_adapter_dir,
+            vllm_adapter_path=args.vllm_lora_path,
+            adapter_name=args.lora_adapter_name,
+            sleep_level=args.sleep_level,
+            lora_r=args.lora_rank,
+            lora_alpha=args.lora_alpha,
+            lora_lr=args.lora_lr,
+            train_device=args.lora_device,
+            adapter_sync_cmd=args.adapter_sync_cmd,
+            lora_worker_url=args.lora_worker_url,
+            freeze_policy=args.freeze_policy,
+            timeout=args.request_timeout,
+        )
+    elif args.backend == "strata":
         policy = StrataAPIBackend(
             base_url=args.strata_url,
             api_key=args.strata_key,
@@ -112,7 +174,7 @@ def main(argv: list[str] | None = None) -> int:
 
     shell_pol = "allow" if args.allow_shell else ("deny" if args.deny_shell else "ask")
     repl = BrainstormREPL(
-        workspace_root=Path(args.workspace).resolve(),
+        workspace_root=ws_root,
         policy=policy,
         max_tool_steps=args.max_tool_steps,
         max_tokens_per_turn=args.max_tokens,

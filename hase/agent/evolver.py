@@ -50,6 +50,8 @@ class EvolutionReport:
     updated_priors_count: int = 0
     snapshot_path: str | None = None
     lora_adapter_path: str | None = None
+    online_lora_updated: bool = False
+    online_lora_active_model: str | None = None
     rollout_logs: list[str] = field(default_factory=list)
 
 
@@ -735,9 +737,56 @@ class BrainstormEvolver:
             on_progress("[Stage 4/4] Updating GRPO behavioral priors...", 96.0)
         num_priors = self._update_grpo_priors(final_harness)
 
-        # Optional Stage 5: Offline PyTorch LoRA GRPO weight export + server hot-reload
+        # Stage 5: Online vLLM Sleep/Wake LoRA GRPO (automatic on VLLMSleepWakeLoRABackend)
+        #          OR Offline PyTorch LoRA GRPO export when `train_lora_model` is requested.
         lora_path_str: str | None = None
-        if train_lora_model and not self.policy.freeze_policy:
+        online_lora_updated = False
+        online_lora_active_model: str | None = None
+        from hase.backends.vllm_sleep_lora import VLLMSleepWakeLoRABackend
+
+        if isinstance(self.policy, VLLMSleepWakeLoRABackend) and not self.policy.freeze_policy:
+            if on_progress:
+                on_progress(
+                    "[Stage 5] Online vLLM Sleep/Wake + PyTorch LoRA GRPO Co-Evolution...", 98.0
+                )
+            from hase.agent.lora_trainer import build_turn_batch_from_store
+
+            try:
+                turn_batch, num_tr, skip_reason = build_turn_batch_from_store(
+                    self.store, aligned_harness=final_harness
+                )
+                if not turn_batch:
+                    msg = f"online vLLM LoRA skipped: {skip_reason}"
+                    logs.append(msg)
+                    if on_log:
+                        on_log(msg)
+                else:
+                    lora_res = self.policy.update_from_turn_batch(turn_batch)
+                    if lora_res.get("updated"):
+                        online_lora_updated = True
+                        online_lora_active_model = self.policy.resolve_model()
+                        lora_path_str = str(
+                            lora_res.get("adapter_dir") or self.policy.vllm_adapter_path
+                        )
+                        msg = (
+                            f"online vLLM sleep/wake LoRA hot-loaded (`{online_lora_active_model}`, "
+                            f"trajs={num_tr}, turns={lora_res.get('active_turns')}, "
+                            f"loss {lora_res.get('init_loss', 0.0):.4f} -> {lora_res.get('loss', 0.0):.4f})"
+                        )
+                        logs.append(msg)
+                        if on_log:
+                            on_log(msg)
+                    else:
+                        msg = f"online vLLM LoRA skipped: {lora_res.get('reason', 'not updated')}"
+                        logs.append(msg)
+                        if on_log:
+                            on_log(msg)
+            except Exception as exc:  # noqa: BLE001
+                msg = f"online vLLM LoRA error: {type(exc).__name__}: {exc}"
+                logs.append(msg)
+                if on_log:
+                    on_log(msg)
+        elif train_lora_model and not self.policy.freeze_policy:
             if on_progress:
                 on_progress(f"[Stage 5] Training LoRA GRPO ({train_lora_model})...", 98.0)
             from hase.agent.lora_trainer import LoRAGRPOTrainer
@@ -778,5 +827,7 @@ class BrainstormEvolver:
             updated_priors_count=num_priors,
             snapshot_path=snap_str,
             lora_adapter_path=lora_path_str,
+            online_lora_updated=online_lora_updated,
+            online_lora_active_model=online_lora_active_model,
             rollout_logs=logs,
         )

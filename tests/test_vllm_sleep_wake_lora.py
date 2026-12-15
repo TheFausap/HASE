@@ -421,3 +421,74 @@ def test_appendix_d_hard_22000_token_conversation_cap() -> None:
     orch.run()
     # Turn 1: 8.5k (<22k), Turn 2: 16.5k (<22k), Turn 3: 24.5k (>=22k -> capped at 3 turns, NOT 15!)
     assert pol.calls == 3
+
+
+def test_hase_chat_repl_evolve_and_rollback_with_online_vllm_lora(tmp_path: Path) -> None:
+    """Verify `hase-chat` (`BrainstormREPL`) runs online vLLM sleep/wake LoRA automatically on `/evolve`."""
+    from rich.console import Console
+
+    from hase.agent.repl import BrainstormREPL
+
+    mock_vllm = _MockDevModeVLLMServer().start()
+    adapter_dir = tmp_path / "chat_worker_adapter"
+    ctrl = VLLMSleepWakeController(base_url=mock_vllm.base_v1_url, api_key="chat-token")
+    updater = OnlineLoRAGRPOUpdater(
+        model_name_or_path="tiny",
+        adapter_output_dir=adapter_dir,
+        train_device="cpu",
+        r=4,
+    )
+    worker = LoRAWorkerHTTPServer(
+        controller=ctrl,
+        updater=updater,
+        host="127.0.0.1",
+        port=0,
+        api_key="chat-token",
+    )
+    srv = worker.build_server()
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        ws = tmp_path / "project_ws"
+        ws.mkdir()
+        policy = VLLMSleepWakeLoRABackend(
+            base_url=mock_vllm.base_v1_url,
+            api_key="chat-token",
+            model="Qwen/Qwen4-35B-A3B-FP8",
+            adapter_dir=adapter_dir,
+            vllm_adapter_path=str(adapter_dir),
+            lora_worker_url=f"http://127.0.0.1:{worker.port}",
+        )
+        console = Console(record=True, width=120)
+        repl = BrainstormREPL(
+            workspace_root=ws,
+            policy=policy,
+            console=console,
+            resume_turns=0,
+        )
+        # Speed up Stage 1/2 rollouts in unit test
+        repl.evolver.rollouts_per_stage = 1
+        repl.evolver.max_turns_per_rollout = 1
+
+        # 1. Two initial chat turns on base model + feedback creating reward variance
+        repl.handle_user_turn("Design a cache eviction strategy with latency budgets.")
+        repl.handle_command("/good")
+        repl.handle_user_turn("Give me an architecture overview.")
+        repl.handle_command("/mistake missed memory overhead numbers")
+        assert mock_vllm.chat_models_requested[0] == "Qwen/Qwen4-35B-A3B-FP8"
+
+        # 2. Plain `/evolve` (no model arg!) triggers sleep -> LoRA GRPO -> wake -> hot-load via `:9101` worker
+        repl.handle_command("/evolve")
+        assert policy.adapter_loaded_on_vllm is True
+        assert policy.resolve_model() == "hase-online-lora"
+        assert "HOT-LOADED" in console.export_text()
+
+        # 3. Subsequent `hase-chat` turn automatically routes to `hase-online-lora` on vLLM!
+        repl.handle_user_turn("Now refine the cache design.")
+        assert mock_vllm.chat_models_requested[-1] == "hase-online-lora"
+
+        # 4. `/rollback` reverts active model routing back to the base model
+        repl.handle_command("/rollback")
+        assert policy.resolve_model() == "Qwen/Qwen4-35B-A3B-FP8"
+    finally:
+        worker.shutdown()
+        mock_vllm.stop()

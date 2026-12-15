@@ -108,6 +108,7 @@ class StrataAPIBackend(PolicyBackend):
         self.behavioral_priors: list[dict[str, Any]] = []
         self.update_step = 0
         self._supports_native_tools = True
+        self.request_logprobs = False
         self.server_max_model_len: int | None = None
 
     def _emit_status(self, message: str) -> None:
@@ -319,6 +320,8 @@ class StrataAPIBackend(PolicyBackend):
             if tools and self._supports_native_tools:
                 payload["tools"] = tools
                 payload["tool_choice"] = "auto"
+            if self.request_logprobs:
+                payload["logprobs"] = True
             try:
                 resp = requests.post(
                     f"{self.base_url}/chat/completions",
@@ -390,6 +393,16 @@ class StrataAPIBackend(PolicyBackend):
                 self._supports_native_tools = False
                 continue
 
+            # Fallback cleanly if a server rejects `logprobs: True`
+            if (
+                resp.status_code in {400, 422}
+                and self.request_logprobs
+                and "logprob" in low_body
+                and "maximum context length" not in low_body
+            ):
+                self.request_logprobs = False
+                continue
+
             if resp.status_code >= 400:
                 detail = (resp.text or "").strip()
                 try:
@@ -438,9 +451,30 @@ class StrataAPIBackend(PolicyBackend):
 
             if not content.strip() and reasoning.strip():
                 content = reasoning
+
+            token_lps: list[float] | None = None
+            lp_obj = choice_entry.get("logprobs")
+            if isinstance(lp_obj, dict) and isinstance(lp_obj.get("content"), list):
+                extracted = [
+                    float(tok["logprob"])
+                    for tok in lp_obj["content"]
+                    if isinstance(tok, dict) and "logprob" in tok
+                ]
+                if extracted:
+                    token_lps = extracted
+
+            usage = data.get("usage") or {}
+            p_tok_count = int(usage.get("prompt_tokens") or 0)
+            c_tok_count = int(
+                usage.get("completion_tokens") or (len(token_lps) if token_lps else 0)
+            )
+
             return PolicyTurnOutput(
                 text=content,
                 reasoning_content=reasoning,
+                prompt_token_ids=[0] * p_tok_count if p_tok_count > 0 else None,
+                response_token_ids=[0] * c_tok_count if c_tok_count > 0 else None,
+                token_logprobs=token_lps,
                 tool_calls=structured_calls or None,
                 raw_content=raw_prose,
                 finish_reason=finish_reason,

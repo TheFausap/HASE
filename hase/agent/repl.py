@@ -1476,6 +1476,43 @@ class BrainstormREPL:
             return True
 
         if cmd == "/train-lora":
+            from hase.backends.vllm_sleep_lora import VLLMSleepWakeLoRABackend
+
+            if isinstance(self.policy, VLLMSleepWakeLoRABackend) and not arg:
+                from hase.agent.lora_trainer import build_turn_batch_from_store
+
+                mode_desc = (
+                    f"worker `{self.policy.lora_worker_url}`"
+                    if self.policy.lora_worker_url
+                    else "in-process GPU sleep/wake"
+                )
+                self.console.print(
+                    f"[bold cyan]Running Online vLLM Sleep/Wake + PyTorch LoRA GRPO ({mode_desc})...[/bold cyan]"
+                )
+                try:
+                    turn_batch, num_tr, skip_reason = build_turn_batch_from_store(self.store)
+                    if not turn_batch:
+                        self.console.print(f"[yellow]{skip_reason}[/yellow]")
+                        return True
+                    res = self.policy.update_from_turn_batch(turn_batch)
+                except Exception as exc:  # noqa: BLE001
+                    self.console.print(f"[red]Online vLLM LoRA error: {exc}[/red]")
+                    return True
+                if not res.get("updated"):
+                    self.console.print(
+                        f"[yellow]{res.get('reason', 'Online LoRA not updated.')}[/yellow]"
+                    )
+                else:
+                    active_m = self.policy.resolve_model()
+                    self.console.print(
+                        f"[green]✓ Online vLLM Sleep/Wake LoRA hot-loaded -> active model `{active_m}`![/green]\n"
+                        f"  • Trajectories: {num_tr} | Active turns: {res.get('active_turns')} | "
+                        f"Loss: {res.get('init_loss', 0.0):.4f} → {res.get('loss', 0.0):.4f} | "
+                        f"KL: {res.get('kl', 0.0):.5f}\n"
+                        f"  • Reload status: {res.get('lora_reload')}"
+                    )
+                return True
+
             model_target = arg or "tiny"
             self.console.print(
                 f"[bold cyan]Training zero-copy PyTorch LoRA GRPO adapter (`model={model_target}`) "
@@ -1650,10 +1687,23 @@ class BrainstormREPL:
             return True
 
         if cmd == "/rollback":
+            from hase.backends.vllm_sleep_lora import VLLMSleepWakeLoRABackend
+
             restored = self.store.rollback_harness()
-            if restored is None:
+            reverted_lora = False
+            if (
+                isinstance(self.policy, VLLMSleepWakeLoRABackend)
+                and self.policy.adapter_loaded_on_vllm
+                and self.policy.use_online_adapter
+            ):
+                base_m = self.policy.deactivate_online_adapter()
+                reverted_lora = True
+                self.console.print(
+                    f"[green]Reverted active vLLM model routing back to base model `{base_m}`.[/green]"
+                )
+            if restored is None and not reverted_lora:
                 self.console.print("[yellow]No snapshots available in `.hase/snapshots/` to roll back.[/yellow]")
-            else:
+            elif restored is not None:
                 self.console.print(f"[green]Rolled back `.hase/harness/` from `{restored.name}`.[/green]")
             return True
 
@@ -1729,7 +1779,14 @@ class BrainstormREPL:
             f"{rep.updated_priors_count} active",
             "[green]UPDATED[/green]" if rep.updated_priors_count else "[dim]Waiting for episodes[/dim]",
         )
-        if rep.lora_adapter_path:
+        if rep.online_lora_updated:
+            tbl.add_row(
+                "Online vLLM Sleep/Wake LoRA Adapter",
+                "-",
+                f"`{rep.online_lora_active_model}` ({rep.lora_adapter_path})",
+                "[green]HOT-LOADED[/green]",
+            )
+        elif rep.lora_adapter_path:
             tbl.add_row(
                 "Offline PEFT LoRA Adapter (`.safetensors`)",
                 "-",
@@ -1780,10 +1837,25 @@ class BrainstormREPL:
             if self.neural_head.is_trained
             else "Untrained",
         )
-        tbl.add_row(
-            "PEFT LoRA Adapter (`.hase/adapters/latest/`)",
-            "Exported (`adapter_model.safetensors`)" if has_lora else "None yet (`/train-lora`)",
-        )
+        from hase.backends.vllm_sleep_lora import VLLMSleepWakeLoRABackend
+
+        if isinstance(self.policy, VLLMSleepWakeLoRABackend):
+            w_tag = (
+                f"via `{self.policy.lora_worker_url}`"
+                if self.policy.lora_worker_url
+                else "in-process sleep/wake"
+            )
+            lora_state = (
+                f"Active (`{self.policy.adapter_name}`, {w_tag})"
+                if (self.policy.adapter_loaded_on_vllm and self.policy.use_online_adapter)
+                else f"Standby — base model ({w_tag}; updates on `/evolve` or `/train-lora`)"
+            )
+            tbl.add_row("Online vLLM Sleep/Wake LoRA", lora_state)
+        else:
+            tbl.add_row(
+                "PEFT LoRA Adapter (`.hase/adapters/latest/`)",
+                "Exported (`adapter_model.safetensors`)" if has_lora else "None yet (`/train-lora`)",
+            )
         tbl.add_row("Active GRPO Priors (`.hase/priors.json`)", str(len(priors)))
         tbl.add_row(
             "Loaded Plugins / Skills / Subagents",

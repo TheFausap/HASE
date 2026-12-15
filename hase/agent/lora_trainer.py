@@ -266,6 +266,91 @@ def reload_lora_on_server(
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
+def build_turn_batch_from_store(
+    store: HASEBrainstormStore,
+    aligned_harness: Any | None = None,
+    max_trajectories: int = 32,
+) -> tuple[list[dict[str, Any]], int, str | None]:
+    """Collect logged `hase-chat` trajectories/episodes and compute entropic GRPO turn advantages.
+
+    Returns `(turn_batch, num_trajectories, skip_reason)` ready for `VLLMSleepWakeLoRABackend.update_from_turn_batch`.
+    """
+    harness = aligned_harness or store.load_harness()
+    trajs = store.list_trajectories()
+    if len(trajs) >= 2:
+        trajs = trajs[-max_trajectories:]
+    else:
+        trajs = []
+        for ep in store.list_episodes()[-max_trajectories:]:
+            trajs.append(
+                LoggedTrajectory(
+                    episode_id=ep.episode_id,
+                    group_id=ep.group_id or "session_pool",
+                    session_id=ep.session_id,
+                    query=ep.query,
+                    lens=ep.lens,
+                    steps=[
+                        {
+                            "prompt_messages": [
+                                {"role": "system", "content": harness.files.get("prompt.md", "")},
+                                {"role": "user", "content": ep.query},
+                            ],
+                            "assistant_text": ep.response,
+                        }
+                    ],
+                    final_response=ep.response,
+                    proxy_score=ep.proxy_score,
+                    oracle_score=ep.oracle_score,
+                    timestamp=ep.timestamp,
+                )
+            )
+
+    if len(trajs) < 2:
+        return [], len(trajs), "Need at least 2 logged trajectories/episodes."
+
+    by_group: dict[str, list[LoggedTrajectory]] = defaultdict(list)
+    singletons: list[LoggedTrajectory] = []
+    temp_groups: dict[str, list[LoggedTrajectory]] = defaultdict(list)
+    for tr in trajs:
+        temp_groups[tr.group_id].append(tr)
+    for gid, items in temp_groups.items():
+        if len(items) >= 2:
+            by_group[gid].extend(items)
+        else:
+            singletons.extend(items)
+    if len(singletons) >= 2:
+        by_group["pooled_session"] = singletons
+    elif singletons and by_group:
+        first_k = next(iter(by_group))
+        by_group[first_k].extend(singletons)
+
+    turn_batch: list[dict[str, Any]] = []
+    for items in by_group.values():
+        rewards: list[float] = []
+        for tr in items:
+            if tr.oracle_score is not None:
+                rewards.append(float(tr.oracle_score))
+            else:
+                sc, _, _ = store.run_critic(tr.query, tr.final_response, harness=harness)
+                rewards.append(float(sc))
+        advs = compute_entropic_advantages(rewards, target_entropy_ratio=0.75)
+        for tr, adv in zip(items, advs):
+            if abs(adv) < 1e-6:
+                continue
+            for st in tr.steps[:4]:
+                turn_batch.append(
+                    {
+                        "prompt_messages": st.get("prompt_messages", []),
+                        "assistant_text": st.get("assistant_text", ""),
+                        "advantage": float(adv),
+                    }
+                )
+
+    if not turn_batch:
+        return [], len(trajs), "All trajectory rewards were identical (zero advantage variance)."
+    return turn_batch, len(trajs), None
+
+
 class LoRAGRPOTrainer:
     """Offline/On-demand PyTorch LoRA GRPO Trainer over `.hase/trajectories.jsonl`."""
 

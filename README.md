@@ -151,6 +151,7 @@ Why port `9101` exists: vLLM on `:9100` exposes `/sleep`, `/wake_up`, and `/v1/l
 
 2. **On your client workstation** (runs the sandbox rollouts against `:9100` and delegates only the end-of-epoch gradient step over HTTP JSON to `:9101/step`):
    ```bash
+   # Either run benchmark discovery (`hase`):
    .venv/bin/python -m hase.cli \
      --task heilbronn \
      --backend vllm_lora \
@@ -161,7 +162,16 @@ Why port `9101` exists: vLLM on `:9100` exposes `/sleep`, `/wake_up`, and `/v1/l
      --max-conv-tokens 22000 \
      --phases 8 \
      --output-dir runs/heilbronn_online_lora
+
+   # Or launch interactive `hase-chat` (automatically runs online sleep/wake LoRA on `/evolve`, `/train-lora`, or `--auto-evolve`):
+   .venv/bin/hase-chat \
+     --workspace /path/to/your/project \
+     --backend vllm_lora \
+     --lora-worker-url http://<vllm-host-ip>:9101 \
+     --vllm-lora-path /shared/lora \
+     --auto-evolve
    ```
+   *(Tip: You can also store `HASE_LORA_WORKER_URL` and `HASE_VLLM_LORA_PATH` in `.env` so `.venv/bin/hase-chat --backend vllm_lora --auto-evolve` picks them up automatically.)*
 
 ### Per-Epoch Sleep/Wake Lifecycle
 At the end of every GRPO epoch (`Algorithm 1, Line 12`), both Mode A and Mode B execute the exact same atomic sequence:
