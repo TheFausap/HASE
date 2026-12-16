@@ -861,8 +861,9 @@ class VLLMSleepWakeLoRABackend(StrataAPIBackend):
         mode: str = "sequential",
         latent_steps: int = 16,
         agents: list[dict[str, Any]] | None = None,
-        max_new_tokens: int = 1024,
+        max_new_tokens: int = 2048,
         temperature: float = 0.3,
+        enable_thinking: bool = False,
     ) -> LatentMASResult:
         """Run training-free LatentMAS collaboration via `:9101` GB10 worker or local PyTorch model."""
         if self.lora_worker_url:
@@ -879,6 +880,7 @@ class VLLMSleepWakeLoRABackend(StrataAPIBackend):
                 agents=agents,
                 max_new_tokens=max_new_tokens,
                 temperature=temperature,
+                enable_thinking=enable_thinking,
             )
         model_target = self.latent_model_name or (
             self.updater.model_name if self.updater is not None else self.requested_model
@@ -896,6 +898,7 @@ class VLLMSleepWakeLoRABackend(StrataAPIBackend):
             agents=agents,
             max_new_tokens=max_new_tokens,
             temperature=temperature,
+            enable_thinking=enable_thinking,
         )
 
 
@@ -1006,12 +1009,13 @@ class LoRAWorkerHTTPServer:
                                     body.get("latent_steps") or lc.default_latent_steps
                                 ),
                                 agents=body.get("agents"),
-                                max_new_tokens=int(body.get("max_new_tokens") or 1024),
+                                max_new_tokens=int(body.get("max_new_tokens") or 2048),
                                 temperature=float(
                                     0.3
                                     if body.get("temperature") is None
                                     else body["temperature"]
                                 ),
+                                enable_thinking=bool(body.get("enable_thinking", False)),
                             )
                         finally:
                             if need_sleep:

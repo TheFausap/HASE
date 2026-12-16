@@ -63,6 +63,7 @@ class LatentMASResult:
     mean_latent_norms: dict[str, float] = field(default_factory=dict)
     alignment_target_norm: float = 0.0
     elapsed_s: float = 0.0
+    thinking_text: str = ""
 
     @property
     def agent_names(self) -> list[str]:
@@ -123,6 +124,105 @@ DEFAULT_HIERARCHICAL_ROLES: list[tuple[str, str]] = [
 ]
 
 
+def _prompt_ends_in_unclosed_think(rendered: str) -> bool:
+    """Return True when a rendered prompt opens `<think>` without a subsequent `</think>`."""
+    low = rendered.lower()
+    last_open = low.rfind("<think>")
+    if last_open == -1:
+        return False
+    last_close = low.rfind("</think>")
+    return last_open > last_close
+
+
+def split_thinking_and_answer(
+    text: str, *, started_in_thinking: bool = False
+) -> tuple[str, str, bool]:
+    """Separate `<think>...</think>` reasoning from the final Judger answer.
+
+    Returns `(final_text, thinking_text, unclosed_thinking)`.
+    """
+    raw = text or ""
+    low = raw.lower()
+    close_tag = "</think>"
+    open_tag = "<think>"
+    last_close = low.rfind(close_tag)
+    if last_close != -1:
+        before = raw[:last_close]
+        after = raw[last_close + len(close_tag) :].strip()
+        # Strip any `<think>` wrapper tags from the thinking portion
+        think_clean = before
+        while True:
+            idx = think_clean.lower().find(open_tag)
+            if idx == -1:
+                break
+            think_clean = think_clean[:idx] + think_clean[idx + len(open_tag) :]
+        return after, think_clean.strip(), False
+
+    open_idx = low.find(open_tag)
+    if open_idx != -1:
+        before = raw[:open_idx].strip()
+        after_open = raw[open_idx + len(open_tag) :].strip()
+        return before, after_open, True
+
+    if started_in_thinking:
+        return "", raw.strip(), True
+
+    return raw.strip(), "", False
+
+
+def _sample_next_token(
+    logits_1d: torch.Tensor,
+    temperature: float,
+    top_p: float = 0.95,
+    top_k: int = 20,
+) -> int:
+    """Greedy or top-k + nucleus (top-p) sampling for clean discrete decoding."""
+    if temperature <= 1e-5:
+        return int(torch.argmax(logits_1d, dim=-1).item())
+    scaled = logits_1d.float() / float(temperature)
+    if top_k > 0 and top_k < int(scaled.shape[-1]):
+        top_vals, _ = torch.topk(scaled, top_k)
+        scaled = scaled.masked_fill(scaled < top_vals[-1], float("-inf"))
+    if 0.0 < top_p < 1.0:
+        sorted_logits, sorted_idx = torch.sort(scaled, descending=True)
+        sorted_probs = F.softmax(sorted_logits, dim=-1)
+        cum_probs = torch.cumsum(sorted_probs, dim=-1)
+        remove_mask = cum_probs > top_p
+        if int(remove_mask.shape[0]) > 1:
+            remove_mask[1:] = remove_mask[:-1].clone()
+        remove_mask[0] = False
+        scaled = scaled.clone()
+        scaled.scatter_(0, sorted_idx[remove_mask], float("-inf"))
+    probs = F.softmax(scaled, dim=-1)
+    if not torch.isfinite(probs).all() or float(probs.sum().item()) <= 0.0:
+        return int(torch.argmax(logits_1d, dim=-1).item())
+    return int(torch.multinomial(probs, num_samples=1).item())
+
+
+def _extract_eos_ids(model: Any, tokenizer: Any, fallback_eos: int) -> set[int]:
+    """Collect all EOS token IDs from tokenizer, generation_config, and model config."""
+    ids: set[int] = {int(fallback_eos)}
+
+    def _add(val: Any) -> None:
+        if isinstance(val, int):
+            ids.add(val)
+        elif isinstance(val, (list, tuple, set)):
+            for item in val:
+                if isinstance(item, int):
+                    ids.add(item)
+
+    if tokenizer is not None:
+        _add(getattr(tokenizer, "eos_token_id", None))
+    if model is not None:
+        gen_cfg = getattr(model, "generation_config", None)
+        if gen_cfg is not None:
+            _add(getattr(gen_cfg, "eos_token_id", None))
+        cfg = getattr(model, "config", None)
+        if cfg is not None:
+            _add(getattr(cfg, "eos_token_id", None))
+    return ids
+
+
 def _past_kv_length(past_key_values: Any) -> int:
     """Extract cached sequence length across `transformers` 4.x/5.x `DynamicCache` and tuple caches."""
     if past_key_values is None:
@@ -164,6 +264,7 @@ class LatentMASCollaborator:
         self.tokenizer: Any = None
         self.model: nn.Module | None = None
         self.eos_id: int = 0
+        self.eos_ids: set[int] = {0}
         self._realign_matrix: torch.Tensor | None = None
         self._target_norm: float = 1.0
 
@@ -190,6 +291,7 @@ class LatentMASCollaborator:
                 self.model = TinyCausalLM().to(self.device)
                 self.model.eval()
                 self.eos_id = _ByteTokenizer.EOS_ID
+                self.eos_ids = {self.eos_id}
             else:
                 from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -219,7 +321,12 @@ class LatentMASCollaborator:
                 self.model.eval()
                 if self.tokenizer.pad_token_id is None:
                     self.tokenizer.pad_token = self.tokenizer.eos_token
-                self.eos_id = int(self.tokenizer.eos_token_id)
+                raw_eos = self.tokenizer.eos_token_id
+                if isinstance(raw_eos, (list, tuple)):
+                    self.eos_id = int(raw_eos[0]) if raw_eos else 0
+                else:
+                    self.eos_id = int(raw_eos) if raw_eos is not None else 0
+                self.eos_ids = _extract_eos_ids(self.model, self.tokenizer, self.eos_id)
 
             for p in self.model.parameters():
                 p.requires_grad = False
@@ -287,22 +394,63 @@ class LatentMASCollaborator:
         model_dtype = next(self.model.parameters()).dtype
         return rescaled.to(dtype=model_dtype)
 
-    def _encode_prompt(self, messages: list[dict[str, str]], max_tokens: int = 3072) -> torch.Tensor:
-        if self.is_hf and hasattr(self.tokenizer, "apply_chat_template"):
+    def _apply_chat_template(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        add_generation_prompt: bool = True,
+        enable_thinking: bool = False,
+    ) -> str | None:
+        if not (self.is_hf and hasattr(self.tokenizer, "apply_chat_template")):
+            return None
+        try:
+            return str(
+                self.tokenizer.apply_chat_template(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=add_generation_prompt,
+                    enable_thinking=enable_thinking,
+                )
+            )
+        except TypeError:
+            # Older tokenizers / templates without an `enable_thinking` kwarg
             try:
-                rendered = self.tokenizer.apply_chat_template(
-                    messages, tokenize=False, add_generation_prompt=True
+                return str(
+                    self.tokenizer.apply_chat_template(
+                        messages,
+                        tokenize=False,
+                        add_generation_prompt=add_generation_prompt,
+                    )
                 )
-                ids = self.tokenizer.encode(
-                    rendered,
-                    add_special_tokens=False,
-                    truncation=True,
-                    max_length=max_tokens,
-                )
-                if ids:
-                    return torch.tensor([ids], dtype=torch.long, device=self.device)
             except Exception:  # noqa: BLE001
-                pass
+                return None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _encode_prompt(
+        self,
+        messages: list[dict[str, str]],
+        max_tokens: int = 3072,
+        *,
+        enable_thinking: bool = False,
+    ) -> tuple[torch.Tensor, bool]:
+        rendered = self._apply_chat_template(
+            messages,
+            add_generation_prompt=True,
+            enable_thinking=enable_thinking,
+        )
+        if rendered is not None:
+            ids = self.tokenizer.encode(
+                rendered,
+                add_special_tokens=False,
+                truncation=True,
+                max_length=max_tokens,
+            )
+            if ids:
+                return (
+                    torch.tensor([ids], dtype=torch.long, device=self.device),
+                    _prompt_ends_in_unclosed_think(rendered),
+                )
 
         joined = (
             "\n".join(f"[{m['role'].upper()}]\n{m['content']}" for m in messages)
@@ -312,7 +460,139 @@ class LatentMASCollaborator:
             ids = self.tokenizer.encode(joined, truncation=True, max_length=max_tokens)
         else:
             ids = self.tokenizer.encode(joined, max_len=max_tokens)
-        return torch.tensor([ids], dtype=torch.long, device=self.device)
+        return torch.tensor([ids], dtype=torch.long, device=self.device), False
+
+    def _encode_continuation_prompt(
+        self,
+        handoff_content: str,
+        *,
+        enable_thinking: bool = False,
+        max_tokens: int = 3072,
+    ) -> tuple[torch.Tensor, bool]:
+        """Encode a multi-agent KV continuation turn that closes the prior assistant turn cleanly."""
+        sentinel_u = "__HASE_CONT_U__"
+        sentinel_a = "__HASE_CONT_A__"
+        rendered = self._apply_chat_template(
+            [
+                {"role": "user", "content": sentinel_u},
+                {"role": "assistant", "content": sentinel_a},
+                {"role": "user", "content": handoff_content},
+            ],
+            add_generation_prompt=True,
+            enable_thinking=enable_thinking,
+        )
+        if rendered is not None and sentinel_a in rendered:
+            delta = rendered.split(sentinel_a, 1)[1]
+            ids = self.tokenizer.encode(
+                delta,
+                add_special_tokens=False,
+                truncation=True,
+                max_length=max_tokens,
+            )
+            if ids:
+                return (
+                    torch.tensor([ids], dtype=torch.long, device=self.device),
+                    _prompt_ends_in_unclosed_think(delta),
+                )
+
+        fallback_txt = f"\n[USER]\n{handoff_content}\n[ASSISTANT]\n"
+        if self.is_hf:
+            ids = self.tokenizer.encode(
+                fallback_txt,
+                add_special_tokens=False,
+                truncation=True,
+                max_length=max_tokens,
+            )
+        else:
+            ids = self.tokenizer.encode(fallback_txt, max_len=max_tokens)
+        return torch.tensor([ids], dtype=torch.long, device=self.device), False
+
+    def _encode_hierarchical_judger_frame(
+        self,
+        judger: LatentAgentSpec,
+        task_block: str,
+        *,
+        enable_thinking: bool = False,
+        max_tokens: int = 3072,
+    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """Split the Judger chat-template prompt so specialist latents splice INSIDE the user turn."""
+        sentinel = "__HASE_LATENT_STREAMS__"
+        msgs = [
+            {"role": "system", "content": judger.role_prompt},
+            {
+                "role": "user",
+                "content": (
+                    f"Task:\n{task_block}\n\n"
+                    f"Shared Specialist Latent Working Memory:\n{sentinel}\n\n"
+                    "Synthesize all specialist latent streams above into a clear, rigorous, "
+                    "directly actionable final answer."
+                ),
+            },
+        ]
+        rendered = self._apply_chat_template(
+            msgs,
+            add_generation_prompt=True,
+            enable_thinking=enable_thinking,
+        )
+        if rendered is not None and sentinel in rendered:
+            prefix_txt, suffix_txt = rendered.split(sentinel, 1)
+            p_ids = self.tokenizer.encode(
+                prefix_txt, add_special_tokens=False, truncation=True, max_length=max_tokens
+            )
+            s_ids = self.tokenizer.encode(
+                suffix_txt, add_special_tokens=False, truncation=True, max_length=max_tokens
+            )
+            if p_ids and s_ids:
+                return (
+                    torch.tensor([p_ids], dtype=torch.long, device=self.device),
+                    torch.tensor([s_ids], dtype=torch.long, device=self.device),
+                    _prompt_ends_in_unclosed_think(suffix_txt),
+                )
+
+        prefix_txt = (
+            f"[SYSTEM]\n{judger.role_prompt}\n[USER]\nTask:\n{task_block}\n\n"
+            "Shared Specialist Latent Working Memory:\n"
+        )
+        suffix_txt = (
+            "\n\nSynthesize all specialist latent streams above into a clear, rigorous, "
+            "directly actionable final answer.\n[ASSISTANT]\n"
+        )
+        if self.is_hf:
+            p_ids = self.tokenizer.encode(prefix_txt, truncation=True, max_length=max_tokens)
+            s_ids = self.tokenizer.encode(
+                suffix_txt, add_special_tokens=False, truncation=True, max_length=max_tokens
+            )
+        else:
+            p_ids = self.tokenizer.encode(prefix_txt, max_len=max_tokens)
+            s_ids = self.tokenizer.encode(suffix_txt, max_len=max_tokens)
+        return (
+            torch.tensor([p_ids], dtype=torch.long, device=self.device),
+            torch.tensor([s_ids], dtype=torch.long, device=self.device),
+            False,
+        )
+
+    def _get_eos_ids(self) -> set[int]:
+        return set(self.eos_ids) | {int(self.eos_id)}
+
+    def _single_tag_token_ids(self, tag: str) -> set[int]:
+        if not self.is_hf or self.tokenizer is None:
+            return set()
+        ids: set[int] = set()
+        try:
+            enc = self.tokenizer.encode(tag, add_special_tokens=False)
+            if isinstance(enc, list) and len(enc) == 1:
+                ids.add(int(enc[0]))
+        except Exception:  # noqa: BLE001
+            pass
+        if hasattr(self.tokenizer, "convert_tokens_to_ids"):
+            try:
+                tid = self.tokenizer.convert_tokens_to_ids(tag)
+                unk = getattr(self.tokenizer, "unk_token_id", None)
+                if isinstance(tid, int) and tid >= 0 and tid != unk:
+                    ids.add(tid)
+            except Exception:  # noqa: BLE001
+                pass
+        return ids
 
     def _embed_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         assert self.model is not None
@@ -342,26 +622,61 @@ class LatentMASCollaborator:
         tiny_embeds_seq: torch.Tensor | None,
         max_new_tokens: int,
         temperature: float,
-    ) -> tuple[str, int]:
-        """Decode discrete text tokens ONLY at the final Judger stage."""
+        *,
+        top_p: float = 0.95,
+        top_k: int = 20,
+        started_in_thinking: bool = False,
+        enable_thinking: bool = False,
+    ) -> tuple[str, str, int]:
+        """Decode discrete text tokens ONLY at the final Judger stage.
+
+        Enforces a thinking-token budget when a reasoning model enters `<think>`:
+        if the model does not close `</think>` in time, `\n</think>\n\n` is injected
+        into the live KV cache so the remaining token budget always produces a
+        complete final answer instead of a truncated thinking trace.
+        """
         assert self.model is not None
         generated: list[int] = []
         cur_logits = last_logits
         past = past_key_values
         cur_embeds = tiny_embeds_seq
+        eos_ids = self._get_eos_ids()
+        open_think_ids = self._single_tag_token_ids("<think>")
+        close_think_ids = self._single_tag_token_ids("</think>")
 
         cap = max(1, min(max_new_tokens, 256 if not self.is_hf else max_new_tokens))
-        for _ in range(cap):
-            if temperature <= 1e-5:
-                next_id = int(torch.argmax(cur_logits[0], dim=-1).item())
-            else:
-                probs = F.softmax(cur_logits[0].float() / temperature, dim=-1)
-                next_id = int(torch.multinomial(probs, num_samples=1).item())
-            if next_id == self.eos_id and generated:
+        in_thinking = bool(started_in_thinking)
+        forced_close = False
+        if enable_thinking:
+            answer_reserve = min(1024, max(4, cap // 2))
+        else:
+            answer_reserve = min(1536, max(4, (cap * 2) // 3))
+        think_budget = max(1, cap - answer_reserve)
+        total_limit = cap
+
+        while len(generated) < total_limit:
+            next_id = _sample_next_token(
+                cur_logits[0], temperature=temperature, top_p=top_p, top_k=top_k
+            )
+            if next_id in eos_ids and generated:
                 break
             generated.append(next_id)
-            if next_id == self.eos_id:
+            if next_id in eos_ids:
                 break
+
+            if next_id in open_think_ids:
+                in_thinking = True
+            elif next_id in close_think_ids:
+                in_thinking = False
+            elif self.is_hf and (
+                not (open_think_ids and close_think_ids)
+                and (len(generated) <= 16 or len(generated) % 8 == 0 or len(generated) >= think_budget)
+            ):
+                partial = self.tokenizer.decode(generated, skip_special_tokens=False)
+                if started_in_thinking:
+                    in_thinking = "</think>" not in partial.lower()
+                else:
+                    in_thinking = _prompt_ends_in_unclosed_think(partial)
 
             tok_t = torch.tensor([[next_id]], dtype=torch.long, device=self.device)
             if isinstance(self.model, TinyCausalLM):
@@ -381,11 +696,66 @@ class LatentMASCollaborator:
                 past = out.past_key_values
                 cur_logits = out.logits[:, -1, :]
 
+                # Budget-force closing `</think>` if a reasoning model is still inside `<think>`
+                if (
+                    self.is_hf
+                    and cap >= 8
+                    and in_thinking
+                    and not forced_close
+                    and len(generated) >= think_budget
+                ):
+                    close_ids = self.tokenizer.encode("\n</think>\n\n", add_special_tokens=False)
+                    if close_ids:
+                        close_t = torch.tensor([close_ids], dtype=torch.long, device=self.device)
+                        p_len = _past_kv_length(past)
+                        c_mask = torch.ones(
+                            (1, p_len + len(close_ids)), dtype=torch.long, device=self.device
+                        )
+                        c_out = self.model(
+                            input_ids=close_t,
+                            attention_mask=c_mask,
+                            past_key_values=past,
+                            use_cache=True,
+                            return_dict=True,
+                        )
+                        past = c_out.past_key_values
+                        cur_logits = c_out.logits[:, -1, :]
+                        generated.extend(int(t) for t in close_ids)
+                        total_limit = max(total_limit, len(generated) + answer_reserve)
+                        in_thinking = False
+                        forced_close = True
+
         if self.is_hf:
-            text = self.tokenizer.decode(generated, skip_special_tokens=True).strip()
+            # Prefer token-level `</think>` split so even special-token `</think>` markers are preserved
+            last_close_pos = -1
+            if close_think_ids:
+                for pos in range(len(generated) - 1, -1, -1):
+                    if generated[pos] in close_think_ids:
+                        last_close_pos = pos
+                        break
+            if last_close_pos != -1:
+                think_raw = self.tokenizer.decode(
+                    generated[:last_close_pos], skip_special_tokens=True
+                )
+                ans_raw = self.tokenizer.decode(
+                    generated[last_close_pos + 1 :], skip_special_tokens=True
+                )
+                # Also strip any nested/stray `<think>` tags inside either side
+                _, think_clean, _ = split_thinking_and_answer(
+                    f"{think_raw}</think>", started_in_thinking=True
+                )
+                final_text = ans_raw.strip()
+                thinking_text = think_clean
+            else:
+                raw_text = self.tokenizer.decode(generated, skip_special_tokens=True)
+                final_text, thinking_text, _ = split_thinking_and_answer(
+                    raw_text, started_in_thinking=started_in_thinking
+                )
         else:
-            text = self.tokenizer.decode(generated).strip()
-        return text, len(generated)
+            final_text = self.tokenizer.decode(generated).strip()
+            thinking_text = ""
+
+        return final_text, thinking_text, len(generated)
 
     def _build_agent_specs(
         self,
@@ -430,8 +800,9 @@ class LatentMASCollaborator:
         mode: str = "sequential",
         latent_steps: int | None = None,
         agents: list[dict[str, Any] | LatentAgentSpec] | None = None,
-        max_new_tokens: int = 1024,
+        max_new_tokens: int = 2048,
         temperature: float = 0.3,
+        enable_thinking: bool = False,
     ) -> LatentMASResult:
         """Execute training-free Sequential or Hierarchical LatentMAS collaboration."""
         t0 = time.monotonic()
@@ -453,12 +824,14 @@ class LatentMASCollaborator:
         task_block = f"{query.strip()}\n\nContext:\n{context.strip()}" if context.strip() else query.strip()
         per_agent_steps: dict[str, int] = {}
         mean_norms: dict[str, float] = {}
+        thinking_text = ""
 
         with self._lock, torch.no_grad():
             if norm_mode == "sequential":
                 past: Any = None
                 tiny_seq: torch.Tensor | None = None
                 last_logits: torch.Tensor | None = None
+                judger_in_thinking = False
 
                 for idx, ag in enumerate(specs):
                     is_last = idx == len(specs) - 1
@@ -467,21 +840,23 @@ class LatentMASCollaborator:
                             {"role": "system", "content": ag.role_prompt},
                             {"role": "user", "content": task_block},
                         ]
+                        seg_ids, seg_in_thinking = self._encode_prompt(
+                            msgs, enable_thinking=enable_thinking
+                        )
                     else:
-                        msgs = [
-                            {
-                                "role": "user",
-                                "content": (
-                                    f"[{ag.name} Handoff]: {ag.role_prompt}\n"
-                                    + (
-                                        "Now synthesize and output the final answer."
-                                        if is_last
-                                        else "Continue reasoning in latent working memory."
-                                    )
-                                ),
-                            }
-                        ]
-                    seg_ids = self._encode_prompt(msgs)
+                        handoff_txt = (
+                            f"[{ag.name} Handoff]: {ag.role_prompt}\n"
+                            + (
+                                "Now synthesize and output the final answer directly."
+                                if is_last
+                                else "Continue reasoning in latent working memory."
+                            )
+                        )
+                        seg_ids, seg_in_thinking = self._encode_continuation_prompt(
+                            handoff_txt, enable_thinking=enable_thinking
+                        )
+                    if is_last:
+                        judger_in_thinking = seg_in_thinking
 
                     if isinstance(self.model, TinyCausalLM):
                         seg_emb = self._embed_ids(seg_ids)
@@ -541,12 +916,14 @@ class LatentMASCollaborator:
                         mean_norms[ag.name] = round(sum(step_norms) / len(step_norms), 4)
 
                 assert last_logits is not None
-                final_text, comp_toks = self._decode_from_state(
+                final_text, thinking_text, comp_toks = self._decode_from_state(
                     last_logits=last_logits,
                     past_key_values=past,
                     tiny_embeds_seq=tiny_seq,
                     max_new_tokens=max_new_tokens,
                     temperature=temperature,
+                    started_in_thinking=judger_in_thinking,
+                    enable_thinking=enable_thinking,
                 )
             else:
                 # Hierarchical LatentMAS: Each specialist runs in an isolated fresh KV context,
@@ -560,7 +937,7 @@ class LatentMASCollaborator:
                         {"role": "system", "content": sp.role_prompt},
                         {"role": "user", "content": task_block},
                     ]
-                    sp_ids = self._encode_prompt(sp_msgs)
+                    sp_ids, _ = self._encode_prompt(sp_msgs, enable_thinking=enable_thinking)
                     m_steps = max(1, sp.latent_steps)
                     per_agent_steps[sp.name] = m_steps
                     collected_latents: list[torch.Tensor] = []
@@ -611,17 +988,13 @@ class LatentMASCollaborator:
                     specialist_streams.append((sp.name, torch.cat(collected_latents, dim=1)))
 
                 per_agent_steps[judger.name] = 0
-                # Assemble Judger composite `inputs_embeds`: [intro_embeds, tag_1, E^{(1)}, ..., outro_embeds]
-                intro_ids = self._encode_prompt(
-                    [
-                        {"role": "system", "content": judger.role_prompt},
-                        {
-                            "role": "user",
-                            "content": f"Task:\n{task_block}\n\nShared Specialist Latent Working Memory:",
-                        },
-                    ]
+                # Assemble Judger composite `inputs_embeds` with specialist latents spliced INSIDE the user turn
+                prefix_ids, suffix_ids, judger_in_thinking = self._encode_hierarchical_judger_frame(
+                    judger=judger,
+                    task_block=task_block,
+                    enable_thinking=enable_thinking,
                 )
-                embed_chunks: list[torch.Tensor] = [self._embed_ids(intro_ids)]
+                embed_chunks: list[torch.Tensor] = [self._embed_ids(prefix_ids)]
                 for sp_name, sp_latents in specialist_streams:
                     tag_txt = f"\n[{sp_name} Latent Stream]: "
                     if self.is_hf:
@@ -631,14 +1004,7 @@ class LatentMASCollaborator:
                     tag_t = torch.tensor([t_ids], dtype=torch.long, device=self.device)
                     embed_chunks.append(self._embed_ids(tag_t))
                     embed_chunks.append(sp_latents)
-
-                outro_txt = "\nSynthesize all specialist latent streams into the final answer:\n"
-                if self.is_hf:
-                    o_ids = self.tokenizer.encode(outro_txt, add_special_tokens=False) or [self.eos_id]
-                else:
-                    o_ids = list(outro_txt.encode("utf-8"))
-                outro_t = torch.tensor([o_ids], dtype=torch.long, device=self.device)
-                embed_chunks.append(self._embed_ids(outro_t))
+                embed_chunks.append(self._embed_ids(suffix_ids))
 
                 full_embeds = torch.cat(embed_chunks, dim=1)
                 if isinstance(self.model, TinyCausalLM):
@@ -659,12 +1025,14 @@ class LatentMASCollaborator:
                     j_logits = j_out.logits[:, -1, :]
                     j_tiny_seq = None
 
-                final_text, comp_toks = self._decode_from_state(
+                final_text, thinking_text, comp_toks = self._decode_from_state(
                     last_logits=j_logits,
                     past_key_values=j_past,
                     tiny_embeds_seq=j_tiny_seq,
                     max_new_tokens=max_new_tokens,
                     temperature=temperature,
+                    started_in_thinking=judger_in_thinking,
+                    enable_thinking=enable_thinking,
                 )
 
         total_latent = sum(per_agent_steps.values())
@@ -686,6 +1054,7 @@ class LatentMASCollaborator:
             mean_latent_norms=mean_norms,
             alignment_target_norm=round(self._target_norm, 4),
             elapsed_s=elapsed,
+            thinking_text=thinking_text,
         )
 
 
@@ -715,10 +1084,11 @@ class RemoteLatentMASClient:
         mode: str = "sequential",
         latent_steps: int = 16,
         agents: list[dict[str, Any]] | None = None,
-        max_new_tokens: int = 1024,
+        max_new_tokens: int = 2048,
         temperature: float = 0.3,
         model_name_or_path: str | None = None,
         sleep_vllm: bool | None = None,
+        enable_thinking: bool = False,
     ) -> LatentMASResult:
         payload: dict[str, Any] = {
             "query": query,
@@ -727,6 +1097,7 @@ class RemoteLatentMASClient:
             "latent_steps": int(latent_steps),
             "max_new_tokens": int(max_new_tokens),
             "temperature": float(temperature),
+            "enable_thinking": bool(enable_thinking),
         }
         if agents:
             payload["agents"] = agents
@@ -785,4 +1156,5 @@ class RemoteLatentMASClient:
             mean_latent_norms=dict(data.get("mean_latent_norms", {})),
             alignment_target_norm=float(data.get("alignment_target_norm", 0.0)),
             elapsed_s=float(data.get("elapsed_s", 0.0)),
+            thinking_text=str(data.get("thinking_text", "")),
         )

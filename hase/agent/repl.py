@@ -737,12 +737,20 @@ class BrainstormREPL:
         mode: str = "sequential",
         latent_steps: int | None = None,
         context: str = "",
-        max_new_tokens: int = 768,
+        max_new_tokens: int | None = None,
+        enable_thinking: bool | None = None,
     ) -> Any:
         """Execute LatentMAS multi-agent continuous hidden-state + KV-cache collaboration via `:9101` or local PyTorch."""
         from hase.latent_mas import LatentMASCollaborator, RemoteLatentMASClient
 
         steps_val = max(1, int(latent_steps if latent_steps is not None else self.default_latent_steps))
+        use_thinking = self.enable_thinking if enable_thinking is None else bool(enable_thinking)
+        tok_budget = int(
+            max_new_tokens
+            if max_new_tokens is not None
+            else (4096 if use_thinking else 2048)
+        )
+        temp_val = 0.6 if use_thinking else 0.4
         if self.lora_worker_url:
             worker_key = str(
                 self.lora_worker_key
@@ -760,10 +768,11 @@ class BrainstormREPL:
                 query=query,
                 mode=mode,
                 latent_steps=steps_val,
-                max_new_tokens=max_new_tokens,
-                temperature=0.6,
+                max_new_tokens=tok_budget,
+                temperature=temp_val,
                 model_name_or_path=self.latent_model,
                 context=context,
+                enable_thinking=use_thinking,
             )
         if self.latent_model:
             if (
@@ -777,9 +786,10 @@ class BrainstormREPL:
                 query=query,
                 mode=mode,
                 latent_steps=steps_val,
-                max_new_tokens=max_new_tokens,
-                temperature=0.6,
+                max_new_tokens=tok_budget,
+                temperature=temp_val,
                 context=context,
+                enable_thinking=use_thinking,
             )
         raise RuntimeError(
             "LatentMAS requires either `--lora-worker-url http://<gb10-ip>:9101` (with `hase-lora-worker "
@@ -790,15 +800,20 @@ class BrainstormREPL:
         self, query: str, mode: str, latent_steps: int, context: str
     ) -> str:
         """Workspace tool bridge for `<latent_collaborate>` / `latent_collaborate(...)`."""
+        from hase.latent_mas import split_thinking_and_answer
+
         try:
             res = self.run_latent_collaboration(
                 query=query,
                 mode=mode,
                 latent_steps=latent_steps,
                 context=context,
+                enable_thinking=False,
             )
         except Exception as exc:  # noqa: BLE001
             return f"LatentMASError: {type(exc).__name__}: {exc}"
+        clean_final, _, _ = split_thinking_and_answer(res.final_text)
+        body_text = clean_final or res.final_text
         chain = " -> ".join(res.agent_names) if res.mode == "sequential" else (
             "[" + " + ".join(res.agent_names[:-1]) + f"] -> {res.agent_names[-1]}"
         )
@@ -806,7 +821,7 @@ class BrainstormREPL:
             f"=== LatentMAS Continuous Collaboration (`{res.model}` | mode=`{res.mode}`: {chain} | "
             f"{res.total_latent_steps} latent thought steps | ~{res.estimated_text_tokens_saved} text tokens saved | "
             f"{res.elapsed_sec:.2f}s) ===\n"
-            f"{res.final_text}"
+            f"{body_text}"
         )
 
     def _detect_hallucinated_execution_claim(
@@ -1449,10 +1464,14 @@ class BrainstormREPL:
         return candidates
 
     def handle_latent(self, arg_text: str) -> Any:
-        """Parse `/latent [seq|hier] [--steps N] <prompt>` and run LatentMAS continuous collaboration."""
+        """Parse `/latent [seq|hier] [--steps N] [--max-tokens N] [--think|--no-think] <prompt>` and run LatentMAS."""
+        from hase.latent_mas import split_thinking_and_answer
+
         tokens = arg_text.strip().split()
         mode = "sequential"
         steps = self.default_latent_steps
+        max_new_tokens: int | None = None
+        think_override: bool | None = None
 
         idx = 0
         while idx < len(tokens):
@@ -1469,12 +1488,28 @@ class BrainstormREPL:
                 steps = max(1, min(256, int(tok_low.split("=", 1)[1])))
                 idx += 1
                 continue
+            if tok_low in {"--max-tokens", "--tokens"} and idx + 1 < len(tokens) and tokens[idx + 1].isdigit():
+                max_new_tokens = max(64, min(16384, int(tokens[idx + 1])))
+                idx += 2
+                continue
+            if tok_low.startswith("--max-tokens=") and tok_low.split("=", 1)[1].isdigit():
+                max_new_tokens = max(64, min(16384, int(tok_low.split("=", 1)[1])))
+                idx += 1
+                continue
+            if tok_low in {"--think", "--thinking"}:
+                think_override = True
+                idx += 1
+                continue
+            if tok_low in {"--no-think", "--no-thinking"}:
+                think_override = False
+                idx += 1
+                continue
             break
 
         prompt = " ".join(tokens[idx:]).strip()
         if not prompt:
             self.console.print(
-                "[red]Usage: `/latent [seq|hier] [--steps N] <question or design problem>`[/red]"
+                "[red]Usage: `/latent [seq|hier] [--steps N] [--max-tokens N] [--think|--no-think] <question or design problem>`[/red]"
             )
             return None
 
@@ -1505,6 +1540,8 @@ class BrainstormREPL:
                         mode=mode,
                         latent_steps=steps,
                         context=recent_ctx,
+                        max_new_tokens=max_new_tokens,
+                        enable_thinking=think_override,
                     )
             else:
                 res = self.run_latent_collaboration(
@@ -1512,12 +1549,30 @@ class BrainstormREPL:
                     mode=mode,
                     latent_steps=steps,
                     context=recent_ctx,
+                    max_new_tokens=max_new_tokens,
+                    enable_thinking=think_override,
                 )
         except Exception as exc:  # noqa: BLE001
             self.console.print(f"[red]LatentMAS error: {exc}[/red]")
             return None
 
-        reply_md = res.final_text.strip() or "(Empty Judger output)"
+        # Client-side safeguard: cleanly separate any `<think>...</think>` if talking to an older worker
+        parsed_final, parsed_think, unclosed_think = split_thinking_and_answer(res.final_text)
+        if unclosed_think and not parsed_final:
+            self.console.print(
+                "[yellow]⚠ LatentMAS worker returned an unclosed `<think>` trace without a final answer. "
+                "Update & restart `hase-lora-worker` on the GPU server (`git pull` + restart) so `enable_thinking=False` "
+                "and KV thinking-budget closing are active.[/yellow]"
+            )
+            reply_md = parsed_think or res.final_text.strip() or "(Empty Judger output)"
+        else:
+            reply_md = parsed_final or res.final_text.strip() or "(Empty Judger output)"
+        thinking_trace = (getattr(res, "thinking_text", "") or parsed_think).strip()
+        effective_think = self.enable_thinking if think_override is None else think_override
+        if thinking_trace and effective_think and not unclosed_think:
+            self.console.print(
+                f"[dim]💭 Judger thinking trace ({len(thinking_trace)} chars) collapsed; final synthesis below.[/dim]"
+            )
         actions = ["latent_collaborate", "reply"]
         proxy_score, reasons, _ = self.store.run_critic(prompt, reply_md, action_trace=actions)
         lens_label = f"LatentMAS-{res.mode}"
@@ -2204,7 +2259,7 @@ class BrainstormREPL:
 - `/paste`: Dedicated multi-line block mode where `Enter` adds newlines until a line with `END` / `EOF` (or `Ctrl-D`).
 - `/plugins` | `/skill [off|<name>]`: List installed plugins (such as **EGM** `/egm-brainstorm`, `/egm-draft`, `/egm-review`, `/egm-drift-report`, `/egm-lite`) and fresh-context Goldfish subagents, or inspect/exit the active skill workflow.
 - `/fanout [2..4] <prompt>` (or `/ideas`): Generate multiple angles ranked by `critic.py` + `PolicyValueNet V_φ`.
-- `/latent [seq|hier] [--steps N] <prompt>`: Run LatentMAS continuous hidden-state + KV-cache multi-agent deliberation on the `:9101` PyTorch worker (`seq`: `Planner→Critic→Refiner→Judger`; `hier`: isolated specialists spliced into `Judger`).
+- `/latent [seq|hier] [--steps N] [--max-tokens N] [--think|--no-think] <prompt>`: Run LatentMAS continuous hidden-state + KV-cache multi-agent deliberation on the `:9101` PyTorch worker (`seq`: `Planner→Critic→Refiner→Judger`; `hier`: isolated specialists spliced into `Judger`).
 - `/pick <idx> [why]`: Adopt a `/fanout` option; logs a pairwise mismatch if your pick beats the top rank.
 - `/mistake [why]` | `/good [note]`: Explicitly score the previous turn ($E_{\\text{real}} \\in \\{0, 1\\}$).
 - `/evolve [optional_hf_model_for_lora]`: Run HASE co-evolution (`critic.py` semantic repair -> held-out replay validation on `memory_tools.py`/`prompt.md` -> PyTorch `neural_head.pt` -> GRPO priors).

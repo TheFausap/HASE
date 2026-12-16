@@ -21,7 +21,11 @@ from hase.backends.vllm_sleep_lora import (
     VLLMSleepWakeController,
     VLLMSleepWakeLoRABackend,
 )
-from hase.latent_mas import LatentMASCollaborator, RemoteLatentMASClient
+from hase.latent_mas import (
+    LatentMASCollaborator,
+    RemoteLatentMASClient,
+    split_thinking_and_answer,
+)
 
 
 class _MockVLLMState:
@@ -388,3 +392,186 @@ def test_hase_chat_slash_latent_and_latent_collaborate_tool(tmp_path: Path) -> N
             worker_httpd.server_close()
         vllm_httpd.shutdown()
         vllm_httpd.server_close()
+
+
+def test_qwen3_chat_template_enable_thinking_and_turn_boundaries() -> None:
+    """Verify Qwen3 `enable_thinking=False`, sequential `<|im_end|>` closure, and hierarchical user-turn splicing."""
+    captured_calls: list[dict[str, Any]] = []
+
+    class _Qwen3MockTokenizer:
+        eos_token_id = 151645
+        pad_token_id = 151643
+        _vocab: dict[str, int] = {
+            "<|im_start|>": 10,
+            "<|im_end|>": 11,
+            "<think>": 12,
+            "</think>": 13,
+        }
+
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, str]],
+            tokenize: bool = False,
+            add_generation_prompt: bool = True,
+            enable_thinking: bool = True,
+        ) -> str:
+            captured_calls.append({"messages": messages, "enable_thinking": enable_thinking})
+            out = ""
+            for m in messages:
+                out += f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n"
+            if add_generation_prompt:
+                out += "<|im_start|>assistant\n"
+                if not enable_thinking:
+                    out += "<think>\n\n</think>\n\n"
+            return out
+
+        def encode(self, text: str, **kwargs: Any) -> list[int]:
+            return [ord(c) % 200 + 20 for c in text] or [20]
+
+        def decode(self, ids: list[int], **kwargs: Any) -> str:
+            return "".join(chr(32 + (i % 90)) for i in ids)
+
+    collab = LatentMASCollaborator(model_name_or_path="Qwen/Qwen3-4B", device="cpu", lazy_load=True)
+    collab.tokenizer = _Qwen3MockTokenizer()
+    collab.eos_id = 151645
+    collab.eos_ids = {151645, 151643}
+
+    # 1. Continuation turn closes prior assistant turn with `<|im_end|>` and ends with empty `<think>\n\n</think>\n\n`
+    rendered_cont = collab._apply_chat_template(
+        [
+            {"role": "user", "content": "__HASE_CONT_U__"},
+            {"role": "assistant", "content": "__HASE_CONT_A__"},
+            {"role": "user", "content": "[Judger Handoff]: Deliver final answer."},
+        ],
+        add_generation_prompt=True,
+        enable_thinking=False,
+    )
+    assert rendered_cont is not None
+    delta = rendered_cont.split("__HASE_CONT_A__", 1)[1]
+    assert delta.startswith("<|im_end|>\n<|im_start|>user\n[Judger Handoff]:")
+    assert delta.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    assert "<|im_start|>system" not in delta
+
+    cont_ids, in_think = collab._encode_continuation_prompt(
+        "[Judger Handoff]: Deliver final answer.", enable_thinking=False
+    )
+    assert cont_ids.shape[1] > 0
+    assert in_think is False
+    assert all(c["enable_thinking"] is False for c in captured_calls)
+
+    # 2. Hierarchical Judger frame splits inside the user message BEFORE `<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n`
+    from hase.latent_mas import LatentAgentSpec
+
+    prefix_t, suffix_t, h_in_think = collab._encode_hierarchical_judger_frame(
+        judger=LatentAgentSpec(name="Judger", role_prompt="Synthesize cleanly.", latent_steps=0),
+        task_block="Compare A vs B",
+        enable_thinking=False,
+    )
+    assert prefix_t.shape[1] > 0
+    assert suffix_t.shape[1] > 0
+    assert h_in_think is False
+    # Verify the last call rendered sentinel inside user content and closed `<think>\n\n</think>\n\n` in suffix
+    last_rendered = collab._apply_chat_template(
+        captured_calls[-1]["messages"], add_generation_prompt=True, enable_thinking=False
+    )
+    assert last_rendered is not None
+    pre, suf = last_rendered.split("__HASE_LATENT_STREAMS__", 1)
+    assert "<|im_start|>assistant" not in pre
+    assert "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n" in suf
+
+
+def test_thinking_budget_forcing_closes_unclosed_think_and_decodes_final_answer() -> None:
+    """Verify `_decode_from_state` injects `\n</think>\n\n` when a reasoning model exceeds its thinking budget."""
+    # Token IDs: 1=EOS, 2=<think>, 3=</think>, 4='thought ', 5='FINAL ', 6='ANSWER', 7='\n'
+    tok_map = {1: "", 2: "<think>", 3: "</think>", 4: "thought ", 5: "FINAL ", 6: "ANSWER", 7: "\n"}
+
+    class _ThinkOnlyTokenizer:
+        eos_token_id = 1
+        pad_token_id = 0
+
+        def encode(self, text: str, **kwargs: Any) -> list[int]:
+            if text == "<think>":
+                return [2]
+            if text == "</think>":
+                return [3]
+            if "</think>" in text:
+                return [7, 3, 7]
+            return [4]
+
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return {"<think>": 2, "</think>": 3}.get(tok, -1)
+
+        def decode(self, ids: list[int], **kwargs: Any) -> str:
+            return "".join(tok_map.get(i, "") for i in ids)
+
+    class _DummyOut:
+        def __init__(self, logits: torch.Tensor, past: Any) -> None:
+            self.logits = logits
+            self.past_key_values = past
+
+    class _StubbornThinkingModel(torch.nn.Module):
+        """Emits `<think>` then repeats token 4 forever until `</think>` (token 3) is injected, then emits `FINAL ANSWER` + EOS."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.dummy = torch.nn.Parameter(torch.zeros(1))
+            self.saw_close = False
+            self.after_close_step = 0
+
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            attention_mask: torch.Tensor | None = None,
+            past_key_values: Any = None,
+            use_cache: bool = True,
+            return_dict: bool = True,
+        ) -> _DummyOut:
+            seq_in = input_ids[0].tolist()
+            if 3 in seq_in:
+                self.saw_close = True
+            prev_len = int(past_key_values[0][0].shape[-2]) if past_key_values is not None else 0
+            new_len = prev_len + len(seq_in)
+            new_past = ((torch.zeros(1, 1, new_len, 1), torch.zeros(1, 1, new_len, 1)),)
+            logits = torch.full((1, len(seq_in), 10), -10.0)
+            if not self.saw_close:
+                logits[:, -1, 4] = 10.0  # keep thinking forever
+            else:
+                seq_ans = [5, 6, 1]  # FINAL -> ANSWER -> EOS
+                nxt = seq_ans[min(self.after_close_step, len(seq_ans) - 1)]
+                self.after_close_step += 1
+                logits[:, -1, nxt] = 10.0
+            return _DummyOut(logits=logits, past=new_past)
+
+    collab = LatentMASCollaborator(model_name_or_path="mock-thinking", device="cpu", lazy_load=True)
+    collab.tokenizer = _ThinkOnlyTokenizer()
+    collab.model = _StubbornThinkingModel()
+    collab.eos_id = 1
+    collab.eos_ids = {1}
+    collab._loaded = True
+
+    # First logit predicts `<think>` (token 2)
+    init_logits = torch.full((1, 10), -10.0)
+    init_logits[0, 2] = 10.0
+    init_past = ((torch.zeros(1, 1, 5, 1), torch.zeros(1, 1, 5, 1)),)
+
+    final_text, thinking_text, comp_toks = collab._decode_from_state(
+        last_logits=init_logits,
+        past_key_values=init_past,
+        tiny_embeds_seq=None,
+        max_new_tokens=16,
+        temperature=0.0,
+        started_in_thinking=False,
+        enable_thinking=False,
+    )
+    assert collab.model.saw_close is True
+    assert final_text == "FINAL ANSWER"
+    assert "thought" in thinking_text
+    assert "<think>" not in final_text
+    assert "</think>" not in final_text
+    assert comp_toks >= 5
+
+    # Also verify `split_thinking_and_answer` across all edge cases
+    assert split_thinking_and_answer("<think>abc</think>\nFinal.") == ("Final.", "abc", False)
+    assert split_thinking_and_answer("abc</think>\nFinal.", started_in_thinking=True) == ("Final.", "abc", False)
+    assert split_thinking_and_answer("<think>incomplete reasoning...") == ("", "incomplete reasoning...", True)
+    assert split_thinking_and_answer("plain direct output") == ("plain direct output", "", False)
