@@ -25,6 +25,7 @@ Implements the core continuous latent-space collaboration engine from Gen-Verse/
 
 from __future__ import annotations
 
+import inspect
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -175,11 +176,40 @@ def _sample_next_token(
     temperature: float,
     top_p: float = 0.95,
     top_k: int = 20,
+    *,
+    generated_ids: list[int] | None = None,
+    repetition_penalty: float = 1.0,
+    consecutive_repeat_penalty: float = 0.0,
 ) -> int:
-    """Greedy or top-k + nucleus (top-p) sampling for clean discrete decoding."""
+    """Greedy or top-k + nucleus (top-p) sampling with mild repetition & punctuation-loop guards."""
+    work = logits_1d.float()
+    if generated_ids and repetition_penalty > 1.0:
+        work = work.clone()
+        recent = set(generated_ids[-64:])
+        vocab_sz = int(work.shape[-1])
+        valid = [tid for tid in recent if 0 <= tid < vocab_sz]
+        if valid:
+            idx_t = torch.tensor(valid, dtype=torch.long, device=work.device)
+            vals = work[idx_t]
+            work[idx_t] = torch.where(
+                vals > 0, vals / float(repetition_penalty), vals * float(repetition_penalty)
+            )
+    if generated_ids and consecutive_repeat_penalty > 0.0 and len(generated_ids) >= 2:
+        last_tok = generated_ids[-1]
+        if 0 <= last_tok < int(work.shape[-1]) and generated_ids[-2] == last_tok:
+            run_len = 2
+            for k in range(len(generated_ids) - 3, -1, -1):
+                if generated_ids[k] == last_tok:
+                    run_len += 1
+                else:
+                    break
+            if work is logits_1d:
+                work = work.clone()
+            work[last_tok] = work[last_tok] - float(consecutive_repeat_penalty) * float(run_len)
+
     if temperature <= 1e-5:
-        return int(torch.argmax(logits_1d, dim=-1).item())
-    scaled = logits_1d.float() / float(temperature)
+        return int(torch.argmax(work, dim=-1).item())
+    scaled = work / float(temperature)
     if top_k > 0 and top_k < int(scaled.shape[-1]):
         top_vals, _ = torch.topk(scaled, top_k)
         scaled = scaled.masked_fill(scaled < top_vals[-1], float("-inf"))
@@ -195,7 +225,7 @@ def _sample_next_token(
         scaled.scatter_(0, sorted_idx[remove_mask], float("-inf"))
     probs = F.softmax(scaled, dim=-1)
     if not torch.isfinite(probs).all() or float(probs.sum().item()) <= 0.0:
-        return int(torch.argmax(logits_1d, dim=-1).item())
+        return int(torch.argmax(work, dim=-1).item())
     return int(torch.multinomial(probs, num_samples=1).item())
 
 
@@ -247,9 +277,10 @@ class LatentMASCollaborator:
         self,
         model_name_or_path: str = "Qwen/Qwen3-4B",
         device: str | None = None,
-        ridge_lambda: float = 1e-3,
+        ridge_lambda: float = 1e-5,
         default_latent_steps: int = 16,
         lazy_load: bool = True,
+        latent_projection: str = "soft_manifold",
     ) -> None:
         self.model_name = model_name_or_path
         self.device = torch.device(
@@ -258,6 +289,9 @@ class LatentMASCollaborator:
         self.ridge_lambda = ridge_lambda
         self.default_latent_steps = default_latent_steps
         self.is_hf = model_name_or_path != "tiny"
+        self.latent_projection = (
+            "ridge" if str(latent_projection).lower() == "ridge" else "soft_manifold"
+        )
 
         self._lock = threading.Lock()
         self._loaded = False
@@ -267,6 +301,8 @@ class LatentMASCollaborator:
         self.eos_ids: set[int] = {0}
         self._realign_matrix: torch.Tensor | None = None
         self._target_norm: float = 1.0
+        self._forward_sig_params: set[str] | None = None
+        self._forward_sig_model_id: int | None = None
 
         if not lazy_load:
             self.ensure_loaded()
@@ -373,9 +409,7 @@ class LatentMASCollaborator:
                 return eye, target_norm
 
             gram = w_out.t() @ w_out
-            reg = float(self.ridge_lambda) * (
-                float(torch.diagonal(gram).mean().abs().item()) or 1.0
-            )
+            reg = max(1e-7, float(self.ridge_lambda))
             gram_reg = gram + reg * torch.eye(d_out, device=self.device, dtype=torch.float32)
             rhs = w_out.t() @ w_in  # (d_out, d_in)
             try:
@@ -393,6 +427,146 @@ class LatentMASCollaborator:
         rescaled = (aligned / norm) * self._target_norm
         model_dtype = next(self.model.parameters()).dtype
         return rescaled.to(dtype=model_dtype)
+
+    def _collect_latent_exclude_ids(self, vocab_size: int) -> list[int]:
+        """Collect special/control token IDs that must not be mixed into continuous latent thoughts."""
+        excluded: set[int] = set(self._get_eos_ids())
+        if self.is_hf and self.tokenizer is not None:
+            raw_special = getattr(self.tokenizer, "all_special_ids", None)
+            if isinstance(raw_special, (list, tuple, set)):
+                for tid in raw_special:
+                    if isinstance(tid, int):
+                        excluded.add(tid)
+            for tag in ("<think>", "</think>", "<|im_start|>", "<|im_end|>", "<|endoftext|>"):
+                excluded.update(self._single_tag_token_ids(tag))
+        return [tid for tid in excluded if 0 <= tid < vocab_size]
+
+    def compute_latent_embedding(
+        self,
+        last_hidden: torch.Tensor,
+        last_logits: torch.Tensor | None = None,
+        *,
+        top_k: int = 64,
+        top_p: float = 0.95,
+    ) -> torch.Tensor:
+        """Compute the next in-manifold continuous latent embedding `(B, d)`.
+
+        In default `soft_manifold` mode, builds a probability-weighted continuous
+        superposition over the top-K native input embeddings `W_in[v]` (excluding
+        control/EOS tokens) and stabilizes its L2 norm onto `target_norm`. This keeps
+        every continuous latent step strictly inside the span of `W_in` with zero
+        RMSNorm outlier-channel pollution (preventing BPE spacing corruption and
+        punctuation drift on tied-embedding models like Qwen3-4B).
+        """
+        assert self.model is not None
+        if self.latent_projection == "ridge" or last_logits is None:
+            return self.apply_latent_realignment(last_hidden)
+
+        w_in_raw, _ = self._get_input_and_output_embeddings(self.model)
+        v_shared = min(int(w_in_raw.shape[0]), int(last_logits.shape[-1]))
+        if v_shared <= 1:
+            return self.apply_latent_realignment(last_hidden)
+
+        logits_f = last_logits[:, :v_shared].float()
+        exclude_ids = self._collect_latent_exclude_ids(v_shared)
+        if exclude_ids and (v_shared - len(exclude_ids)) >= 4:
+            logits_f = logits_f.clone()
+            ex_t = torch.tensor(exclude_ids, dtype=torch.long, device=logits_f.device)
+            logits_f.index_fill_(-1, ex_t, float("-inf"))
+
+        k = min(max(1, int(top_k)), v_shared)
+        top_vals, top_idx = torch.topk(logits_f, k, dim=-1)
+        probs = F.softmax(top_vals, dim=-1)
+
+        if 0.0 < top_p < 1.0 and k > 1:
+            cum_probs = torch.cumsum(probs, dim=-1)
+            keep_mask = cum_probs <= top_p
+            keep_mask[:, 0] = True
+            # Keep the boundary token that crosses `top_p`
+            keep_mask[:, 1:] = keep_mask[:, 1:] | (cum_probs[:, :-1] < top_p)
+            masked_vals = top_vals.masked_fill(~keep_mask, float("-inf"))
+            probs = F.softmax(masked_vals, dim=-1)
+
+        if not torch.isfinite(probs).all():
+            return self.apply_latent_realignment(last_hidden)
+
+        top_embeds = w_in_raw[top_idx].to(device=last_hidden.device, dtype=torch.float32)
+        soft_vec = torch.sum(probs.unsqueeze(-1) * top_embeds, dim=1)
+        norm = soft_vec.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        rescaled = (soft_vec / norm) * self._target_norm
+        model_dtype = next(self.model.parameters()).dtype
+        return rescaled.to(dtype=model_dtype)
+
+    def _get_forward_params(self) -> set[str]:
+        assert self.model is not None
+        mid = id(self.model)
+        if self._forward_sig_model_id == mid and self._forward_sig_params is not None:
+            return self._forward_sig_params
+        try:
+            params = set(inspect.signature(self.model.forward).parameters.keys())
+        except (TypeError, ValueError):
+            params = set()
+        self._forward_sig_params = params
+        self._forward_sig_model_id = mid
+        return params
+
+    def _model_forward_cached(
+        self,
+        *,
+        past_key_values: Any = None,
+        input_ids: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        output_hidden_states: bool = False,
+    ) -> Any:
+        """Invoke `self.model(...)` with exact monotonic `position_ids` & `cache_position`."""
+        assert self.model is not None
+        if input_ids is not None:
+            seq_len = int(input_ids.shape[1])
+        else:
+            assert inputs_embeds is not None
+            seq_len = int(inputs_embeds.shape[1])
+        past_len = _past_kv_length(past_key_values)
+        attn_mask = torch.ones((1, past_len + seq_len), dtype=torch.long, device=self.device)
+        cache_position = torch.arange(
+            past_len, past_len + seq_len, dtype=torch.long, device=self.device
+        )
+        position_ids = cache_position.unsqueeze(0)
+
+        kwargs: dict[str, Any] = {
+            "attention_mask": attn_mask,
+            "use_cache": True,
+            "return_dict": True,
+        }
+        if past_key_values is not None:
+            kwargs["past_key_values"] = past_key_values
+        if input_ids is not None:
+            kwargs["input_ids"] = input_ids
+        else:
+            kwargs["inputs_embeds"] = inputs_embeds
+        if output_hidden_states:
+            kwargs["output_hidden_states"] = True
+
+        fwd_params = self._get_forward_params()
+        if "position_ids" in fwd_params:
+            kwargs["position_ids"] = position_ids
+        if "cache_position" in fwd_params:
+            kwargs["cache_position"] = cache_position
+        return self.model(**kwargs)
+
+    def _decode_tokens_clean(self, token_ids: list[int], *, skip_special_tokens: bool = True) -> str:
+        """Decode token IDs without `clean_up_tokenization_spaces` mangling punctuation/spacing."""
+        if not self.is_hf:
+            return str(self.tokenizer.decode(token_ids))
+        try:
+            return str(
+                self.tokenizer.decode(
+                    token_ids,
+                    skip_special_tokens=skip_special_tokens,
+                    clean_up_tokenization_spaces=False,
+                )
+            )
+        except TypeError:
+            return str(self.tokenizer.decode(token_ids, skip_special_tokens=skip_special_tokens))
 
     def _apply_chat_template(
         self,
@@ -623,8 +797,10 @@ class LatentMASCollaborator:
         max_new_tokens: int,
         temperature: float,
         *,
-        top_p: float = 0.95,
+        top_p: float | None = None,
         top_k: int = 20,
+        repetition_penalty: float | None = None,
+        consecutive_repeat_penalty: float | None = None,
         started_in_thinking: bool = False,
         enable_thinking: bool = False,
     ) -> tuple[str, str, int]:
@@ -644,6 +820,19 @@ class LatentMASCollaborator:
         open_think_ids = self._single_tag_token_ids("<think>")
         close_think_ids = self._single_tag_token_ids("</think>")
 
+        # Qwen3 best-practice sampling defaults: tighter top_p + mild repetition guard in non-thinking mode
+        eff_top_p = (0.95 if enable_thinking else 0.8) if top_p is None else float(top_p)
+        eff_rep_pen = (
+            (1.0 if (enable_thinking or temperature <= 1e-5) else 1.05)
+            if repetition_penalty is None
+            else float(repetition_penalty)
+        )
+        eff_consec_pen = (
+            (0.0 if temperature <= 1e-5 else 2.0)
+            if consecutive_repeat_penalty is None
+            else float(consecutive_repeat_penalty)
+        )
+
         cap = max(1, min(max_new_tokens, 256 if not self.is_hf else max_new_tokens))
         in_thinking = bool(started_in_thinking)
         forced_close = False
@@ -656,7 +845,13 @@ class LatentMASCollaborator:
 
         while len(generated) < total_limit:
             next_id = _sample_next_token(
-                cur_logits[0], temperature=temperature, top_p=top_p, top_k=top_k
+                cur_logits[0],
+                temperature=temperature,
+                top_p=eff_top_p,
+                top_k=top_k,
+                generated_ids=generated,
+                repetition_penalty=eff_rep_pen,
+                consecutive_repeat_penalty=eff_consec_pen,
             )
             if next_id in eos_ids and generated:
                 break
@@ -672,7 +867,7 @@ class LatentMASCollaborator:
                 not (open_think_ids and close_think_ids)
                 and (len(generated) <= 16 or len(generated) % 8 == 0 or len(generated) >= think_budget)
             ):
-                partial = self.tokenizer.decode(generated, skip_special_tokens=False)
+                partial = self._decode_tokens_clean(generated, skip_special_tokens=False)
                 if started_in_thinking:
                     in_thinking = "</think>" not in partial.lower()
                 else:
@@ -684,14 +879,9 @@ class LatentMASCollaborator:
                 cur_embeds = torch.cat([cur_embeds, self._embed_ids(tok_t)], dim=1)
                 _, cur_logits = self._tiny_forward_embeds(cur_embeds)
             else:
-                past_len = _past_kv_length(past)
-                attn_mask = torch.ones((1, past_len + 1), dtype=torch.long, device=self.device)
-                out = self.model(
+                out = self._model_forward_cached(
                     input_ids=tok_t,
-                    attention_mask=attn_mask,
                     past_key_values=past,
-                    use_cache=True,
-                    return_dict=True,
                 )
                 past = out.past_key_values
                 cur_logits = out.logits[:, -1, :]
@@ -707,16 +897,9 @@ class LatentMASCollaborator:
                     close_ids = self.tokenizer.encode("\n</think>\n\n", add_special_tokens=False)
                     if close_ids:
                         close_t = torch.tensor([close_ids], dtype=torch.long, device=self.device)
-                        p_len = _past_kv_length(past)
-                        c_mask = torch.ones(
-                            (1, p_len + len(close_ids)), dtype=torch.long, device=self.device
-                        )
-                        c_out = self.model(
+                        c_out = self._model_forward_cached(
                             input_ids=close_t,
-                            attention_mask=c_mask,
                             past_key_values=past,
-                            use_cache=True,
-                            return_dict=True,
                         )
                         past = c_out.past_key_values
                         cur_logits = c_out.logits[:, -1, :]
@@ -734,10 +917,10 @@ class LatentMASCollaborator:
                         last_close_pos = pos
                         break
             if last_close_pos != -1:
-                think_raw = self.tokenizer.decode(
+                think_raw = self._decode_tokens_clean(
                     generated[:last_close_pos], skip_special_tokens=True
                 )
-                ans_raw = self.tokenizer.decode(
+                ans_raw = self._decode_tokens_clean(
                     generated[last_close_pos + 1 :], skip_special_tokens=True
                 )
                 # Also strip any nested/stray `<think>` tags inside either side
@@ -747,12 +930,12 @@ class LatentMASCollaborator:
                 final_text = ans_raw.strip()
                 thinking_text = think_clean
             else:
-                raw_text = self.tokenizer.decode(generated, skip_special_tokens=True)
+                raw_text = self._decode_tokens_clean(generated, skip_special_tokens=True)
                 final_text, thinking_text, _ = split_thinking_and_answer(
                     raw_text, started_in_thinking=started_in_thinking
                 )
         else:
-            final_text = self.tokenizer.decode(generated).strip()
+            final_text = self._decode_tokens_clean(generated).strip()
             thinking_text = ""
 
         return final_text, thinking_text, len(generated)
@@ -865,19 +1048,10 @@ class LatentMASCollaborator:
                         )
                         last_hidden, last_logits = self._tiny_forward_embeds(tiny_seq)
                     else:
-                        past_len = _past_kv_length(past)
-                        attn_mask = torch.ones(
-                            (1, past_len + int(seg_ids.shape[1])),
-                            dtype=torch.long,
-                            device=self.device,
-                        )
-                        out = self.model(
+                        out = self._model_forward_cached(
                             input_ids=seg_ids,
-                            attention_mask=attn_mask,
                             past_key_values=past,
-                            use_cache=True,
                             output_hidden_states=True,
-                            return_dict=True,
                         )
                         past = out.past_key_values
                         last_hidden = out.hidden_states[-1][:, -1, :]
@@ -888,7 +1062,7 @@ class LatentMASCollaborator:
                     step_norms: list[float] = []
 
                     for _ in range(m_steps):
-                        latent_vec = self.apply_latent_realignment(last_hidden)
+                        latent_vec = self.compute_latent_embedding(last_hidden, last_logits)
                         step_norms.append(float(latent_vec.float().norm(dim=-1).mean().item()))
                         latent_embed = latent_vec.unsqueeze(1)  # (1, 1, d)
                         if isinstance(self.model, TinyCausalLM):
@@ -896,17 +1070,10 @@ class LatentMASCollaborator:
                             tiny_seq = torch.cat([tiny_seq, latent_embed], dim=1)
                             last_hidden, last_logits = self._tiny_forward_embeds(tiny_seq)
                         else:
-                            p_len = _past_kv_length(past)
-                            l_mask = torch.ones(
-                                (1, p_len + 1), dtype=torch.long, device=self.device
-                            )
-                            out = self.model(
+                            out = self._model_forward_cached(
                                 inputs_embeds=latent_embed,
-                                attention_mask=l_mask,
                                 past_key_values=past,
-                                use_cache=True,
                                 output_hidden_states=True,
-                                return_dict=True,
                             )
                             past = out.past_key_values
                             last_hidden = out.hidden_states[-1][:, -1, :]
@@ -945,44 +1112,36 @@ class LatentMASCollaborator:
 
                     if isinstance(self.model, TinyCausalLM):
                         sp_seq = self._embed_ids(sp_ids)
-                        last_hidden, _ = self._tiny_forward_embeds(sp_seq)
+                        last_hidden, sp_logits = self._tiny_forward_embeds(sp_seq)
                         for _ in range(m_steps):
-                            l_vec = self.apply_latent_realignment(last_hidden)
+                            l_vec = self.compute_latent_embedding(last_hidden, sp_logits)
                             step_norms.append(float(l_vec.float().norm(dim=-1).mean().item()))
                             l_emb = l_vec.unsqueeze(1)
                             collected_latents.append(l_emb)
                             sp_seq = torch.cat([sp_seq, l_emb], dim=1)
-                            last_hidden, _ = self._tiny_forward_embeds(sp_seq)
+                            last_hidden, sp_logits = self._tiny_forward_embeds(sp_seq)
                     else:
-                        sp_mask = torch.ones_like(sp_ids, dtype=torch.long, device=self.device)
-                        out = self.model(
+                        out = self._model_forward_cached(
                             input_ids=sp_ids,
-                            attention_mask=sp_mask,
-                            use_cache=True,
+                            past_key_values=None,
                             output_hidden_states=True,
-                            return_dict=True,
                         )
                         sp_past = out.past_key_values
                         last_hidden = out.hidden_states[-1][:, -1, :]
+                        sp_logits = out.logits[:, -1, :]
                         for _ in range(m_steps):
-                            l_vec = self.apply_latent_realignment(last_hidden)
+                            l_vec = self.compute_latent_embedding(last_hidden, sp_logits)
                             step_norms.append(float(l_vec.float().norm(dim=-1).mean().item()))
                             l_emb = l_vec.unsqueeze(1)
                             collected_latents.append(l_emb)
-                            p_len = _past_kv_length(sp_past)
-                            l_mask = torch.ones(
-                                (1, p_len + 1), dtype=torch.long, device=self.device
-                            )
-                            out = self.model(
+                            out = self._model_forward_cached(
                                 inputs_embeds=l_emb,
-                                attention_mask=l_mask,
                                 past_key_values=sp_past,
-                                use_cache=True,
                                 output_hidden_states=True,
-                                return_dict=True,
                             )
                             sp_past = out.past_key_values
                             last_hidden = out.hidden_states[-1][:, -1, :]
+                            sp_logits = out.logits[:, -1, :]
 
                     mean_norms[sp.name] = round(sum(step_norms) / len(step_norms), 4)
                     specialist_streams.append((sp.name, torch.cat(collected_latents, dim=1)))
@@ -1012,14 +1171,9 @@ class LatentMASCollaborator:
                     j_past = None
                     j_tiny_seq: torch.Tensor | None = full_embeds
                 else:
-                    j_mask = torch.ones(
-                        (1, int(full_embeds.shape[1])), dtype=torch.long, device=self.device
-                    )
-                    j_out = self.model(
+                    j_out = self._model_forward_cached(
                         inputs_embeds=full_embeds,
-                        attention_mask=j_mask,
-                        use_cache=True,
-                        return_dict=True,
+                        past_key_values=None,
                     )
                     j_past = j_out.past_key_values
                     j_logits = j_out.logits[:, -1, :]

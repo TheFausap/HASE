@@ -575,3 +575,89 @@ def test_thinking_budget_forcing_closes_unclosed_think_and_decodes_final_answer(
     assert split_thinking_and_answer("abc</think>\nFinal.", started_in_thinking=True) == ("Final.", "abc", False)
     assert split_thinking_and_answer("<think>incomplete reasoning...") == ("", "incomplete reasoning...", True)
     assert split_thinking_and_answer("plain direct output") == ("plain direct output", "", False)
+
+
+def test_soft_manifold_blocks_rmsnorm_outliers_and_qwen3_monotonic_positions() -> None:
+    """Verify soft-manifold latent projection eliminates RMSNorm outlier channels and Qwen3 passes monotonic RoPE positions."""
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    from hase.latent_mas import _sample_next_token
+
+    cfg = Qwen3Config(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        tie_word_embeddings=True,
+        eos_token_id=2,
+    )
+    qwen_model = Qwen3ForCausalLM(cfg).eval()
+    # Zero out channel 0 across all token embeddings so any channel-0 energy is strictly OOD (RMSNorm outlier)
+    with torch.no_grad():
+        qwen_model.get_input_embeddings().weight[:, 0] = 0.0
+
+    class _MinTok:
+        eos_token_id = 2
+        pad_token_id = 0
+        all_special_ids = [0, 1, 2]
+
+        def encode(self, text: str, **kwargs: Any) -> list[int]:
+            return [3 + (b % 120) for b in text.encode("utf-8")[:64]] or [3]
+
+        def decode(self, ids: list[int], **kwargs: Any) -> str:
+            return "".join(chr(65 + (i % 26)) for i in ids if i > 2) or "ok"
+
+    collab = LatentMASCollaborator(model_name_or_path="Qwen/Qwen3-4B", device="cpu", lazy_load=True)
+    collab.tokenizer = _MinTok()
+    collab.model = qwen_model
+    collab.eos_id = 2
+    collab.eos_ids = {2}
+    collab._realign_matrix, collab._target_norm = collab._build_latent_realign_matrix(qwen_model)
+    collab._loaded = True
+
+    # Inject a massive RMSNorm outlier on channel 0 (magnitude 500.0) and a huge logit on EOS (id=2)
+    outlier_hidden = torch.zeros(1, 32)
+    outlier_hidden[0, 0] = 500.0
+    outlier_hidden[0, 1] = 1.0
+    logits = torch.zeros(1, 128)
+    logits[0, 2] = 100.0  # EOS must be excluded from soft-manifold latent pool
+    logits[0, 5] = 8.0
+    logits[0, 6] = 7.5
+
+    soft_vec = collab.compute_latent_embedding(outlier_hidden, logits)
+    # Channel 0 MUST stay exactly 0.0 (zero OOD RMSNorm outlier leakage!)
+    assert abs(float(soft_vec[0, 0].item())) < 1e-6
+    assert abs(float(soft_vec.float().norm().item()) - collab._target_norm) < 1e-3
+
+    # Verify full Sequential + Hierarchical Qwen3 forward with explicit position_ids & cache_position
+    seq_res = collab.collaborate(
+        query="Check Qwen3 soft-manifold sequential KV transfer",
+        mode="sequential",
+        latent_steps=3,
+        max_new_tokens=10,
+        temperature=0.0,
+    )
+    assert seq_res.ok and seq_res.total_latent_steps == 9
+
+    hier_res = collab.collaborate(
+        query="Check Qwen3 soft-manifold hierarchical splicing",
+        mode="hierarchical",
+        latent_steps=3,
+        max_new_tokens=10,
+        temperature=0.0,
+    )
+    assert hier_res.ok and hier_res.total_latent_steps == 9
+
+    # Verify consecutive-repeat guard breaks out of repeated-dot loops (`.` token id=4)
+    dot_logits = torch.tensor([-5.0, -5.0, -5.0, -5.0, 5.0, 3.5])
+    # After 3 consecutive dots (`[4, 4, 4]`), penalty `2.0 * 3 = 6.0` drops token 4 below token 5
+    nxt = _sample_next_token(
+        dot_logits,
+        temperature=0.0,
+        generated_ids=[4, 4, 4],
+        repetition_penalty=1.0,
+        consecutive_repeat_penalty=2.0,
+    )
+    assert nxt == 5

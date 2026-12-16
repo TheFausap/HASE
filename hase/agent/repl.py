@@ -750,7 +750,7 @@ class BrainstormREPL:
             if max_new_tokens is not None
             else (4096 if use_thinking else 2048)
         )
-        temp_val = 0.6 if use_thinking else 0.4
+        temp_val = 0.6
         if self.lora_worker_url:
             worker_key = str(
                 self.lora_worker_key
