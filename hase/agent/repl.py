@@ -61,7 +61,7 @@ from hase.agent.workspace_tools import (
     strip_tool_tags,
 )
 from hase.backends.base import PolicyBackend
-from hase.backends.strata_api import StrataAPIBackend
+from hase.backends.strata_api import StrataAPIBackend, _load_dotenv_fallbacks
 
 SLASH_COMMANDS = [
     "/help",
@@ -231,6 +231,7 @@ class BrainstormREPL:
         resume_turns: int = 6,
         lora_reload_url: str | None = None,
         lora_worker_url: str | None = None,
+        lora_worker_key: str | None = None,
         latent_model: str | None = None,
         default_latent_steps: int = 16,
         extra_plugin_dirs: list[Path] | None = None,
@@ -248,12 +249,38 @@ class BrainstormREPL:
             include_global_plugins=include_global_plugins,
         )
         self.active_skill: PluginSkill | None = None
+        file_env = _load_dotenv_fallbacks()
         policy_worker_url = getattr(self.policy, "lora_worker_url", None)
         self.lora_worker_url = (
-            (lora_worker_url or policy_worker_url or os.environ.get("HASE_LORA_WORKER_URL") or "").strip().rstrip("/")
+            (
+                lora_worker_url
+                or policy_worker_url
+                or os.environ.get("HASE_LORA_WORKER_URL")
+                or file_env.get("HASE_LORA_WORKER_URL")
+                or ""
+            )
+            .strip()
+            .rstrip("/")
             or None
         )
-        self.latent_model = (latent_model or os.environ.get("HASE_LATENT_MODEL") or "").strip() or None
+        self.lora_worker_key = (
+            (
+                lora_worker_key
+                or os.environ.get("HASE_LORA_WORKER_KEY")
+                or file_env.get("HASE_LORA_WORKER_KEY")
+                or ""
+            ).strip()
+            or None
+        )
+        self.latent_model = (
+            (
+                latent_model
+                or os.environ.get("HASE_LATENT_MODEL")
+                or file_env.get("HASE_LATENT_MODEL")
+                or ""
+            ).strip()
+            or None
+        )
         self.default_latent_steps = max(1, int(default_latent_steps))
         self._local_latent_collaborator: Any = None
         self.ws_tools = ProjectWorkspaceTools(
@@ -273,7 +300,11 @@ class BrainstormREPL:
         self.default_fanout = default_fanout
         self.enable_thinking = enable_thinking
         self.auto_evolve_on_exit = auto_evolve_on_exit
-        self.lora_reload_url = lora_reload_url or os.environ.get("STRATA_LORA_RELOAD_URL")
+        self.lora_reload_url = (
+            lora_reload_url
+            or os.environ.get("STRATA_LORA_RELOAD_URL")
+            or file_env.get("STRATA_LORA_RELOAD_URL")
+        )
 
         if isinstance(self.policy, StrataAPIBackend):
             self.policy.on_status = lambda msg: self.console.print(f"[yellow]{msg}[/yellow]")
@@ -713,7 +744,13 @@ class BrainstormREPL:
 
         steps_val = max(1, int(latent_steps if latent_steps is not None else self.default_latent_steps))
         if self.lora_worker_url:
-            worker_key = str(getattr(self.policy, "api_key", None) or os.environ.get("STRATA_API_KEY") or "EMPTY")
+            worker_key = str(
+                self.lora_worker_key
+                or getattr(self.policy, "api_key", None)
+                or os.environ.get("STRATA_API_KEY")
+                or _load_dotenv_fallbacks().get("STRATA_API_KEY")
+                or "EMPTY"
+            )
             client = RemoteLatentMASClient(
                 worker_url=self.lora_worker_url,
                 api_key=worker_key,

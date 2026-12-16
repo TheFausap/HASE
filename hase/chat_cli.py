@@ -71,6 +71,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional zero-SSH HTTP `hase-lora-worker` URL on the vLLM host (e.g. http://<vllm-ip>:9101) for online LoRA and/or LatentMAS `/latent`",
     )
     parser.add_argument(
+        "--lora-worker-key",
+        default=None,
+        help="Optional Bearer key for `:9101` worker if different from `--strata-key` / `STRATA_API_KEY` (or `HASE_LORA_WORKER_KEY` in .env)",
+    )
+    parser.add_argument(
         "--latent-model",
         default=None,
         help="Optional HuggingFace CausalLM ID/path (or 'tiny') for LatentMAS continuous multi-agent collaboration (`/latent` & `latent_collaborate`)",
@@ -166,6 +171,7 @@ def main(argv: list[str] | None = None) -> int:
             train_device=args.lora_device,
             adapter_sync_cmd=args.adapter_sync_cmd,
             lora_worker_url=args.lora_worker_url,
+            lora_worker_key=args.lora_worker_key,
             freeze_policy=args.freeze_policy,
             timeout=args.request_timeout,
         )
@@ -196,6 +202,7 @@ def main(argv: list[str] | None = None) -> int:
         resume_turns=0 if args.fresh else 6,
         lora_reload_url=args.lora_reload_url,
         lora_worker_url=args.lora_worker_url,
+        lora_worker_key=args.lora_worker_key,
         latent_model=args.latent_model,
         default_latent_steps=args.latent_steps,
         extra_plugin_dirs=[Path(p).resolve() for p in args.plugin_dir],

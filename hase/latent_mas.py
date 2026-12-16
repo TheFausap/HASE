@@ -734,12 +734,33 @@ class RemoteLatentMASClient:
             payload["model"] = model_name_or_path
         if sleep_vllm is not None:
             payload["sleep_vllm"] = bool(sleep_vllm)
-        resp = requests.post(
-            f"{self.worker_url}/latent_collaborate",
-            headers=self._headers(),
-            json=payload,
-            timeout=self.timeout,
-        )
+        try:
+            resp = requests.post(
+                f"{self.worker_url}/latent_collaborate",
+                headers=self._headers(),
+                json=payload,
+                timeout=self.timeout,
+            )
+        except requests.ConnectionError as exc:
+            raise RuntimeError(
+                f"Cannot reach LatentMAS worker at `{self.worker_url}/latent_collaborate` (connection refused / port closed). "
+                "Make sure you ran `git pull` on the GPU server and started `hase-lora-worker --host 0.0.0.0 --port 9101 "
+                "--latent-model <HF_MODEL>` (and published `-p 9101:9101` or `--network host` if inside Docker)."
+            ) from exc
+        if resp.status_code == 401:
+            raise requests.HTTPError(
+                f"Worker at `{self.worker_url}` returned HTTP 401 Unauthorized. "
+                "Ensure `--api-key` on `hase-lora-worker` matches `STRATA_API_KEY` (or set `HASE_LORA_WORKER_KEY` / "
+                "`--lora-worker-key` on the client, or omit `--api-key` on `hase-lora-worker` to disable worker auth on a trusted LAN).",
+                response=resp,
+            )
+        if resp.status_code == 404:
+            raise requests.HTTPError(
+                f"Worker at `{self.worker_url}` returned HTTP 404 for `/latent_collaborate`. "
+                "The GPU host is running an older `hase-lora-worker` process from before LatentMAS was added — "
+                "run `git pull` on the GPU server and restart `hase-lora-worker --latent-model <HF_MODEL>`.",
+                response=resp,
+            )
         if resp.status_code >= 400:
             detail = resp.text[:400]
             try:

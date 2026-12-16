@@ -622,6 +622,7 @@ class VLLMSleepWakeLoRABackend(StrataAPIBackend):
         offload_to_cpu_after_step: bool = True,
         adapter_sync_cmd: str | None = None,
         lora_worker_url: str | None = None,
+        lora_worker_key: str | None = None,
         latent_model_name_or_path: str | None = None,
         freeze_policy: bool = False,
         timeout: float = 300.0,
@@ -659,6 +660,12 @@ class VLLMSleepWakeLoRABackend(StrataAPIBackend):
             or file_env.get("HASE_LORA_WORKER_URL")
         )
         self.lora_worker_url = resolved_worker.rstrip("/") if resolved_worker else None
+        self.lora_worker_key = (
+            lora_worker_key
+            or os.environ.get("HASE_LORA_WORKER_KEY")
+            or file_env.get("HASE_LORA_WORKER_KEY")
+            or self.api_key
+        )
         self.latent_model_name = (
             latent_model_name_or_path
             or os.environ.get("HASE_LATENT_MODEL")
@@ -769,9 +776,12 @@ class VLLMSleepWakeLoRABackend(StrataAPIBackend):
             self._emit_status(
                 f"[vLLM-LoRA] Sending {len(turn_batch)} advantage-weighted turns to `{self.lora_worker_url}/step`..."
             )
+            worker_hdr = {"Content-Type": "application/json"}
+            if self.lora_worker_key and self.lora_worker_key != "EMPTY":
+                worker_hdr["Authorization"] = f"Bearer {self.lora_worker_key}"
             resp = requests.post(
                 f"{self.lora_worker_url}/step",
-                headers=self._headers(),
+                headers=worker_hdr,
                 json={
                     "turn_batch": turn_batch,
                     "adapter_name": self.adapter_name,
@@ -858,7 +868,7 @@ class VLLMSleepWakeLoRABackend(StrataAPIBackend):
         if self.lora_worker_url:
             client = RemoteLatentMASClient(
                 worker_url=self.lora_worker_url,
-                api_key=self.api_key,
+                api_key=self.lora_worker_key,
                 timeout=self.timeout,
             )
             return client.collaborate(
